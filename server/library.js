@@ -11,6 +11,10 @@ const AUDIO_EXT = new Set([
   '.flac', '.m4a', '.aac', '.webm',
 ]);
 
+function trackId(rel) {
+  return crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12);
+}
+
 async function walkDir(root, relDir, out, depth) {
   if (depth > 10) return;
   let entries;
@@ -53,13 +57,12 @@ class Library {
       const ext = path.extname(rel).toLowerCase();
       const name = path.basename(rel, ext);
       const folder = path.posix.dirname(rel);
-      const id = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12);
+      const id = trackId(rel);
       files.push({
         id,
         rel,
         name,
         folder: folder === '.' ? '' : folder,
-        board: folder === '.' ? '' : folder.split('/')[0],
         ext: ext.slice(1),
         bytes: stat.size,
         modified: stat.mtimeMs,
@@ -114,4 +117,4 @@ class Library {
   }
 }
 
-module.exports = { Library, AUDIO_EXT };
+module.exports = { Library, AUDIO_EXT, trackId };

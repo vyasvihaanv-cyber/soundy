@@ -13,7 +13,6 @@ const ROOT = path.join(__dirname, '..');
   const srv = await createSoundyServer({
     port: Number(process.env.SOUNDY_PORT || 4400),
     libraryDir: path.join(ROOT, 'library'),
-    dataDir: path.join(ROOT, 'data'),
     openPath: (dir) => {
       if (process.platform === 'win32') exec(`explorer "${dir}"`);
       return Promise.resolve();

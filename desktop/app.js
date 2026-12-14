@@ -2,6 +2,7 @@ import { AudioEngine } from './audio.js';
 
 const $ = (sel) => document.querySelector(sel);
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+const ALL_SOUNDS = '__all__';
 const fmt = (seconds) => {
   const s = Math.max(0, Number(seconds) || 0);
   if (s > 0 && s < 10) return `${s.toFixed(1)}s`;
@@ -9,7 +10,6 @@ const fmt = (seconds) => {
   const sec = Math.floor(s % 60);
   return `${m}:${String(sec).padStart(2, '0')}`;
 };
-const trimNum = (n) => String(Number(Number(n).toFixed(2)));
 
 function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
@@ -33,18 +33,18 @@ const engine = new AudioEngine();
 
 const S = {
   library: [],
-  cues: [],
-  cuePos: 0,
+  trackIndex: new Map(),
+  scenes: [],
+  sceneId: ALL_SOUNDS,
+  hadSavedScene: false,
   master: 0.8,
   mixers: 0,
   connected: false,
-  showCueId: null,
   decodeGen: 0,
-  editingIndex: null,
-  editingId: null,
   libSig: '',
   libInitialized: false,
-  board: '__all__',
+  sceneSig: '',
+  scenesLoaded: false,
   importing: false,
 };
 
@@ -53,9 +53,8 @@ const npEls = new Map();
 let ws = null;
 let wsRetry = 0;
 let sendTimer = null;
-let saveTimer = null;
 let toastTimer = null;
-let lastCueSig = null;
+let lastSceneSig = null;
 let pairUrlCache = '';
 
 // ---- Boot ---------------------------------------------------------------
@@ -63,23 +62,23 @@ let pairUrlCache = '';
 async function init() {
   try {
     S.master = clamp(Number(localStorage.getItem('soundy.master') ?? 0.8), 0, 1);
-    S.board = localStorage.getItem('soundy.board') || '__all__';
+    const savedScene = localStorage.getItem('soundy.sceneId');
+    if (savedScene) {
+      S.sceneId = savedScene;
+      S.hadSavedScene = true;
+    }
   } catch {
     S.master = 0.8;
-    S.board = '__all__';
   }
   engine.setMaster(S.master);
   paintMaster();
 
   bindUI();
   connectWS();
-  engine.onChange = () => {
-    requestState();
-    lastCueSig = null;
-  };
+  engine.onChange = () => requestState();
 
-  await Promise.all([loadShow(), loadLibrary(), loadInfo()]);
-  renderCues();
+  await Promise.all([loadLibrary(), loadInfo()]);
+  renderScenes();
   renderPads();
 
   setInterval(tick, 200);
@@ -164,6 +163,8 @@ function handleServer(msg) {
     paintLink();
   } else if (msg.type === 'library' && Array.isArray(msg.payload)) {
     setLibrary(msg.payload);
+  } else if (msg.type === 'scenes' && Array.isArray(msg.payload)) {
+    setScenes(msg.payload);
   }
 }
 
@@ -200,28 +201,30 @@ function sendState() {
 }
 
 function buildState() {
+  const index = S.sceneId === ALL_SOUNDS ? -1 : S.scenes.findIndex((scene) => scene.id === S.sceneId);
+  const next = nextSceneTarget();
   return {
     master: S.master,
     tracks: engine.list().map((inst) => ({
       iid: inst.iid,
       trackId: inst.trackId,
       name: inst.name,
-      cueLabel: inst.cueLabel || null,
+      scene: inst.scene || null,
       gain: inst.gain,
       muted: inst.muted,
       loop: !!inst.loop,
       duration: inst.duration || 0,
       pos: engine.position(inst.iid),
     })),
-    nextCue: S.cues[S.cuePos]
-      ? {
-          label: S.cues[S.cuePos].label || `Q${S.cuePos + 1}`,
-          index: S.cuePos,
-          total: S.cues.length,
-        }
+    scene: {
+      key: S.sceneId === ALL_SOUNDS ? null : S.sceneId,
+      label: activeSceneLabel(),
+      index: index >= 0 ? index + 1 : 0,
+      total: S.scenes.length,
+    },
+    nextScene: next
+      ? { label: next.name, index: S.scenes.findIndex((scene) => scene.id === next.id) + 1 }
       : null,
-    cuePos: S.cuePos,
-    cueTotal: S.cues.length,
     libraryCount: S.library.length,
     sentAt: Date.now(),
   };
@@ -233,6 +236,7 @@ async function loadLibrary() {
   try {
     const data = await (await fetch('/api/library')).json();
     setLibrary(Array.isArray(data.tracks) ? data.tracks : []);
+    setScenes(Array.isArray(data.scenes) ? data.scenes : []);
   } catch (err) {
     toast(`Could not load library: ${err.message}`, 'error');
   }
@@ -241,6 +245,7 @@ async function loadLibrary() {
 function setLibrary(tracks) {
   const prev = new Map(S.library.map((t) => [t.id, t.modified]));
   S.library = tracks;
+  S.trackIndex = new Map(tracks.map((t) => [t.id, t]));
   const sig = tracks.map((t) => `${t.id}:${t.modified}`).join('|');
   if (sig === S.libSig && S.libInitialized) return;
 
@@ -252,6 +257,8 @@ function setLibrary(tracks) {
 
   S.libSig = sig;
   S.libInitialized = true;
+  ensureScene();
+  renderScenes();
   renderPads();
   decodeLibrary(tracks);
 }
@@ -312,41 +319,454 @@ function updatePadMeta(trackId, ok) {
   }
 }
 
-function boardList() {
-  const counts = new Map();
-  for (const track of S.library) {
-    const board = track.board || '';
-    counts.set(board, (counts.get(board) || 0) + 1);
+// ---- Scenes -------------------------------------------------------------
+
+function newSceneId() {
+  if (globalThis.crypto && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 10);
   }
-  return [...counts.entries()]
-    .map(([name, count]) => ({ name, count, label: name || 'Library' }))
-    .sort((a, b) =>
-      a.name === '' ? -1 : b.name === '' ? 1 : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-    );
+  const bytes = new Uint8Array(5);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function renderBoards() {
-  const select = $('#boardSelect');
-  const boards = boardList();
-  select.replaceChildren(new Option(`All soundboards (${S.library.length})`, '__all__'));
-  for (const board of boards) {
-    select.append(new Option(`${board.label} (${board.count})`, board.name));
+function scenesSignature(scenes) {
+  return scenes.map((s) => `${s.id}:${s.name}:${s.tracks.join(',')}`).join('|');
+}
+
+function setScenes(list) {
+  const scenes = list.filter((scene) => scene && scene.id && scene.name);
+  const sig = scenesSignature(scenes);
+  if (sig === S.sceneSig && S.scenesLoaded) return;
+  S.sceneSig = sig;
+  S.scenes = scenes;
+  S.scenesLoaded = true;
+  ensureScene();
+  renderScenes();
+  renderPads();
+  requestState();
+}
+
+function sceneById(id) {
+  return S.scenes.find((scene) => scene.id === id) || null;
+}
+
+function activeScene() {
+  return S.sceneId === ALL_SOUNDS ? null : sceneById(S.sceneId);
+}
+
+function activeSceneLabel() {
+  return activeScene()?.name || 'All sounds';
+}
+
+function sceneTracks(scene) {
+  if (!scene) return S.library;
+  const out = [];
+  for (const id of scene.tracks) {
+    const track = S.trackIndex.get(id);
+    if (track) out.push(track);
   }
-  const exists = S.board === '__all__' || boards.some((b) => b.name === S.board);
-  if (!exists) S.board = '__all__';
-  select.value = S.board;
+  return out;
+}
+
+function ensureScene() {
+  if (!S.scenesLoaded) return;
+  if (!S.scenes.length) {
+    S.sceneId = ALL_SOUNDS;
+    return;
+  }
+  if (S.sceneId !== ALL_SOUNDS && !sceneById(S.sceneId)) {
+    S.sceneId = S.scenes[0].id;
+    persistScene();
+    return;
+  }
+  // First run with scenes: open on the top of the list, ready for Next.
+  if (S.sceneId === ALL_SOUNDS && !S.hadSavedScene) {
+    S.sceneId = S.scenes[0].id;
+    persistScene();
+  }
+}
+
+function persistScene() {
+  S.hadSavedScene = true;
+  try {
+    localStorage.setItem('soundy.sceneId', S.sceneId);
+  } catch {
+    /* ignore */
+  }
+}
+
+function nextSceneTarget() {
+  if (!S.scenes.length) return null;
+  if (S.sceneId === ALL_SOUNDS) return S.scenes[0];
+  const index = S.scenes.findIndex((scene) => scene.id === S.sceneId);
+  if (index < 0) return S.scenes[0];
+  return S.scenes[index + 1] || null;
+}
+
+function previousSceneTarget() {
+  if (!S.scenes.length) return null;
+  if (S.sceneId === ALL_SOUNDS) return S.scenes[S.scenes.length - 1];
+  const index = S.scenes.findIndex((scene) => scene.id === S.sceneId);
+  if (index <= 0) return null;
+  return S.scenes[index - 1];
+}
+
+function liveTrackIds() {
+  return new Set(engine.list().map((inst) => inst.trackId));
+}
+
+function sceneSignature() {
+  return `${[...liveTrackIds()].sort().join(',')}@${S.sceneId}`;
+}
+
+function renderScenes() {
+  const list = $('#sceneList');
+  const scroll = list.scrollTop;
+  list.replaceChildren();
+  lastSceneSig = sceneSignature();
+
+  const live = liveTrackIds();
+  const anyLive = live.size > 0;
+
+  if (!S.scenes.length) {
+    list.append(
+      h('li', {
+        class: 'scene-empty',
+        text: 'No scenes yet. Create one with + Scene, or import a .zip whose folders become scenes.',
+      })
+    );
+  } else {
+    list.append(
+      sceneRow({
+        id: ALL_SOUNDS,
+        label: 'All sounds',
+        count: S.library.length,
+        number: 'ALL',
+        playing: anyLive,
+        isAll: true,
+      })
+    );
+    S.scenes.forEach((scene, index) => {
+      list.append(
+        sceneRow({
+          id: scene.id,
+          label: scene.name,
+          count: scene.tracks.filter((id) => S.trackIndex.has(id)).length,
+          number: String(index + 1),
+          playing: scene.tracks.some((id) => live.has(id)),
+          index,
+        })
+      );
+    });
+  }
+
+  list.scrollTop = scroll;
+
+  const index = S.scenes.findIndex((scene) => scene.id === S.sceneId);
+  $('#scenePos').textContent =
+    S.sceneId === ALL_SOUNDS
+      ? 'ALL SOUNDS'
+      : index >= 0
+        ? `SCENE ${index + 1}/${S.scenes.length}`
+        : 'NO SCENES';
+  $('#sceneCount').textContent = `${S.scenes.length} scene${S.scenes.length === 1 ? '' : 's'} · ${S.library.length} sound${S.library.length === 1 ? '' : 's'}`;
+
+  const next = nextSceneTarget();
+  $('#nextSceneName').textContent = next ? next.name : S.scenes.length ? 'END' : '—';
+
+  const editBtn = $('#editSoundsBtn');
+  editBtn.disabled = S.sceneId === ALL_SOUNDS;
+  editBtn.title =
+    S.sceneId === ALL_SOUNDS
+      ? 'Select a scene first'
+      : `Choose which sounds are in “${activeSceneLabel()}”`;
+}
+
+function sceneRow({ id, label, count, number, playing, isAll = false, index = -1 }) {
+  const active = S.sceneId === id;
+  const scene = isAll ? null : S.scenes[index];
+  const actions = scene
+    ? h(
+        'div',
+        { class: 'scene-actions' },
+        sceneAct('↑', 'Move scene up', () => moveScene(scene.id, -1), index === 0),
+        sceneAct('↓', 'Move scene down', () => moveScene(scene.id, 1), index === S.scenes.length - 1),
+        sceneAct('✎', 'Edit scene', () => openSceneDialog(scene)),
+        sceneAct('✕', 'Delete scene', () => deleteScene(scene), false, 'danger')
+      )
+    : null;
+
+  const li = h(
+    'li',
+    {
+      class: `scene${active ? ' active' : ''}${playing ? ' playing' : ''}${isAll ? ' all' : ''}`,
+      'data-scene': id,
+      role: 'button',
+      tabindex: '0',
+      'aria-pressed': active ? 'true' : 'false',
+    },
+    h('span', { class: 'scene-num', text: number }),
+    h(
+      'div',
+      { class: 'scene-main' },
+      h('span', { class: 'scene-name', text: label }),
+      h('span', {
+        class: 'scene-sub',
+        text: `${count} sound${count === 1 ? '' : 's'}${playing ? ' · playing' : ''}`,
+      })
+    ),
+    playing ? h('span', { class: 'scene-live', title: 'Sounds from this scene are playing' }) : null,
+    actions
+  );
+  li.addEventListener('click', () => selectScene(id));
+  li.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      event.stopPropagation();
+      selectScene(id);
+    }
+  });
+  return li;
+}
+
+function sceneAct(text, title, onClick, disabled = false, extraClass = '') {
+  const btn = h('button', {
+    class: `scene-act${extraClass ? ` ${extraClass}` : ''}`,
+    type: 'button',
+    title,
+    'aria-label': title,
+    text,
+    disabled: disabled || false,
+  });
+  btn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (btn.disabled) return;
+    onClick();
+  });
+  return btn;
+}
+
+function selectScene(id) {
+  if (S.sceneId === id) return;
+  S.sceneId = id;
+  persistScene();
+  renderScenes();
+  renderPads();
+  requestState();
+  scrollSceneIntoView();
+}
+
+function moveScene(id, delta) {
+  const index = S.scenes.findIndex((scene) => scene.id === id);
+  const target = index + delta;
+  if (index < 0 || target < 0 || target >= S.scenes.length) return;
+  const next = S.scenes.slice();
+  [next[index], next[target]] = [next[target], next[index]];
+  saveScenes(next);
+}
+
+async function deleteScene(scene) {
+  if (!scene) return;
+  const ok = window.confirm(`Delete scene “${scene.name}”?\n\nThe sound files stay in the library.`);
+  if (!ok) return;
+  const next = S.scenes.filter((item) => item.id !== scene.id);
+  const selectId = S.sceneId === scene.id ? next[0]?.id || ALL_SOUNDS : S.sceneId;
+  await saveScenes(next, { selectId });
+  toast(`Deleted “${scene.name}”`);
+}
+
+async function saveScenes(next, { selectId } = {}) {
+  S.scenes = next;
+  S.scenesLoaded = true;
+  S.sceneSig = scenesSignature(next);
+  if (selectId !== undefined) S.sceneId = selectId;
+  ensureScene();
+  persistScene();
+  renderScenes();
+  renderPads();
+  requestState();
+
+  try {
+    const res = await fetch('/api/scenes', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenes: next }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Save failed (${res.status})`);
+    if (Array.isArray(data.scenes)) {
+      S.sceneSig = scenesSignature(data.scenes);
+      S.scenes = data.scenes;
+      ensureScene();
+      persistScene();
+      renderScenes();
+      renderPads();
+      requestState();
+    }
+    return true;
+  } catch (err) {
+    toast(err.message || 'Could not save scenes', 'error');
+    return false;
+  }
+}
+
+function nextScene() {
+  const target = nextSceneTarget();
+  if (!target) {
+    toast(S.scenes.length ? 'End of scenes' : 'No scenes yet — create one first');
+    return;
+  }
+  selectScene(target.id);
+  flashGo();
+}
+
+function previousScene() {
+  const target = previousSceneTarget();
+  if (!target) {
+    toast(S.scenes.length ? 'First scene' : 'No scenes yet');
+    return;
+  }
+  selectScene(target.id);
+  scrollSceneIntoView();
+}
+
+function scrollSceneIntoView() {
+  const row = [...document.querySelectorAll('#sceneList .scene')].find(
+    (el) => el.dataset.scene === S.sceneId
+  );
+  row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+// ---- Scene editor -------------------------------------------------------
+
+let dialogSceneId = null;
+let pickSelected = new Set();
+
+function openSceneDialog(scene = null) {
+  const dialog = $('#sceneDialog');
+  dialogSceneId = scene ? scene.id : null;
+  $('#sceneDialogTitle').textContent = scene ? 'Edit scene' : 'New scene';
+  $('#sceneName').value = scene ? scene.name : '';
+  $('#sceneDeleteBtn').hidden = !scene;
+  $('#pickFilter').value = '';
+  pickSelected = new Set(scene ? scene.tracks : []);
+  renderPickList();
+  if (!dialog.open) dialog.showModal();
+  setTimeout(() => {
+    const input = $('#sceneName');
+    input.focus();
+    input.select();
+  }, 30);
+}
+
+function renderPickList() {
+  const list = $('#pickList');
+  const filter = $('#pickFilter').value.trim().toLowerCase();
+  list.replaceChildren();
+  const tracks = S.library.filter((track) => {
+    if (!filter) return true;
+    return `${track.name} ${track.folder}`.toLowerCase().includes(filter);
+  });
+
+  for (const track of tracks) {
+    const box = h('input', { type: 'checkbox', class: 'pick-box' });
+    box.checked = pickSelected.has(track.id);
+    box.addEventListener('change', () => {
+      if (box.checked) pickSelected.add(track.id);
+      else pickSelected.delete(track.id);
+      paintPickCount();
+    });
+    list.append(
+      h(
+        'label',
+        { class: 'pick-row' },
+        box,
+        h(
+          'span',
+          { class: 'pick-main' },
+          h('span', { class: 'pick-name', text: track.name }),
+          h('span', { class: 'pick-folder', text: track.folder || 'Library' })
+        )
+      )
+    );
+  }
+
+  $('#pickEmpty').hidden = S.library.length > 0;
+  paintPickCount();
+}
+
+function paintPickCount() {
+  const n = pickSelected.size;
+  $('#pickCount').textContent = `${n} sound${n === 1 ? '' : 's'} selected`;
+}
+
+async function submitScene(event) {
+  if (event) event.preventDefault();
+  const isEdit = !!dialogSceneId;
+  const name = $('#sceneName').value.replace(/\s+/g, ' ').trim();
+  if (!name) {
+    toast('Give the scene a name', 'error');
+    $('#sceneName').focus();
+    return;
+  }
+  const duplicate = S.scenes.find(
+    (scene) => scene.name.toLowerCase() === name.toLowerCase() && scene.id !== dialogSceneId
+  );
+  if (duplicate) {
+    toast(`“${duplicate.name}” already exists`, 'error');
+    $('#sceneName').focus();
+    return;
+  }
+
+  const tracks = S.library.filter((track) => pickSelected.has(track.id)).map((track) => track.id);
+  const previous = isEdit ? sceneById(dialogSceneId) : null;
+  for (const id of previous?.tracks || []) {
+    if (!S.trackIndex.has(id) && pickSelected.has(id)) tracks.push(id);
+  }
+
+  let next;
+  let id;
+  if (isEdit) {
+    id = dialogSceneId;
+    next = S.scenes.map((scene) =>
+      scene.id === id ? { ...scene, name, tracks } : scene
+    );
+  } else {
+    id = newSceneId();
+    next = [...S.scenes, { id, name, tracks }];
+  }
+
+  $('#sceneDialog').close();
+  const saved = await saveScenes(next, { selectId: id });
+  if (saved) toast(isEdit ? `Saved “${name}”` : `Created “${name}”`);
+}
+
+function deleteFromDialog() {
+  const scene = dialogSceneId ? sceneById(dialogSceneId) : null;
+  if (!scene) return;
+  $('#sceneDialog').close();
+  deleteScene(scene);
+}
+
+// ---- Pads ---------------------------------------------------------------
+
+function padContext(track) {
+  return track.folder || 'Library';
 }
 
 function renderPads() {
-  renderBoards();
+  ensureScene();
   const wrap = $('#pads');
   const search = $('#padSearch').value.trim();
   const query = search.toLowerCase();
-  const list = S.library.filter((track) => {
-    if (S.board !== '__all__' && (track.board || '') !== S.board) return false;
-    if (query && !`${track.name} ${track.folder}`.toLowerCase().includes(query)) return false;
-    return true;
+  const scene = activeScene();
+  const sceneSounds = sceneTracks(scene);
+  const list = sceneSounds.filter((track) => {
+    if (!query) return true;
+    return `${track.name} ${track.folder}`.toLowerCase().includes(query);
   });
+
   wrap.replaceChildren();
   padEls.clear();
 
@@ -357,10 +777,10 @@ function renderPads() {
       {
         class: `pad${ready ? ' ready' : ''}`,
         'data-track': track.id,
-        title: `${track.name}${track.folder ? `\n${track.folder}` : ''}\nClick to play · click again to stop`,
+        title: `${track.name}\n${track.folder || 'Library'}\nClick to play · click again to stop`,
       },
       h('span', { class: 'pad-name', text: track.name }),
-      h('span', { class: 'pad-folder', text: track.folder || 'Library' }),
+      h('span', { class: 'pad-folder', text: padContext(track) }),
       h(
         'span',
         { class: 'pad-foot' },
@@ -373,17 +793,29 @@ function renderPads() {
     padEls.set(track.id, pad);
   }
 
+  $('#padScene').textContent = activeSceneLabel();
   $('#padCount').textContent = `${list.length} sound${list.length === 1 ? '' : 's'}`;
+
   const libraryEmpty = S.library.length === 0;
   $('#padsEmpty').hidden = !libraryEmpty;
-  const noMatch = !libraryEmpty && list.length === 0;
+  $('#noScenes').hidden = libraryEmpty || S.scenes.length > 0;
+
+  const noMatch = !libraryEmpty && S.scenes.length > 0 && list.length === 0;
   $('#padsNoMatch').hidden = !noMatch;
   if (noMatch) {
-    $('#noMatchText').textContent = search
-      ? `Nothing matches “${search}”.`
-      : 'This soundboard has no sounds. Try another one.';
+    $('#noMatchTitle').textContent = query ? 'Nothing matches' : 'No sounds in this scene';
+    $('#noMatchText').textContent = query
+      ? `Nothing matches “${search}” in ${activeSceneLabel()}.`
+      : 'Add sounds to this scene, or switch to All sounds.';
+    $('#editSoundsEmptyBtn').hidden = !scene || !!query;
+    $('#showAllBtn').hidden = S.sceneId === ALL_SOUNDS && !query;
   }
-  $('#showAllBtn').hidden = S.board === '__all__' && !search;
+
+  const editEmpty = $('#editSoundsEmptyBtn');
+  editEmpty.disabled = !scene;
+
+  const editBtn = $('#editSoundsBtn');
+  editBtn.disabled = !scene;
 }
 
 async function togglePad(trackId) {
@@ -397,307 +829,23 @@ async function togglePad(trackId) {
     toast('This sound is still decoding…');
     return;
   }
-  const track = S.library.find((t) => t.id === trackId);
+  const track = S.trackIndex.get(trackId);
   if (!track) return;
+  const scene =
+    activeScene() || S.scenes.find((item) => item.tracks.includes(trackId)) || null;
   try {
-    engine.play({ trackId, name: track.name, gain: 1, fadeIn: 0.01, loop: false });
+    engine.play({
+      trackId,
+      name: track.name,
+      scene: scene ? scene.name : null,
+      sceneKey: scene ? scene.id : null,
+      gain: 1,
+      fadeIn: 0.01,
+      loop: false,
+    });
   } catch (err) {
     toast(`Could not play: ${err.message}`, 'error');
   }
-}
-
-// ---- Cues ---------------------------------------------------------------
-
-async function loadShow() {
-  try {
-    const data = await (await fetch('/api/show')).json();
-    S.cues = Array.isArray(data.cues) ? data.cues : [];
-    S.cuePos = clamp(Number(data.position) || 0, 0, S.cues.length);
-  } catch {
-    S.cues = [];
-    S.cuePos = 0;
-  }
-}
-
-function saveShow() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      await fetch('/api/show', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cues: S.cues, position: S.cuePos }),
-      });
-    } catch {
-      /* ignore */
-    }
-  }, 350);
-}
-
-function trackName(trackId) {
-  return S.library.find((t) => t.id === trackId)?.name || '';
-}
-
-function cueSubtitle(cue) {
-  const bits = [];
-  if (cue.notes) bits.push(cue.notes);
-  const tech = [];
-  if (cue.fadeIn > 0) tech.push(`in ${trimNum(cue.fadeIn)}s`);
-  if (cue.fadeOut > 0) tech.push(`out ${trimNum(cue.fadeOut)}s`);
-  if (cue.loop) tech.push('loop');
-  if (Math.abs((cue.volume ?? 1) - 1) > 0.01) tech.push(`${Math.round(cue.volume * 100)}%`);
-  if (tech.length) bits.push(tech.join(' · '));
-  return bits.join('  —  ');
-}
-
-function renderCues() {
-  const list = $('#cueList');
-  const scroll = list.scrollTop;
-  list.replaceChildren();
-
-  const activeCueIds = new Set(engine.list().map((i) => i.cueId).filter(Boolean));
-  lastCueSig = [...activeCueIds].sort().join(',');
-
-  if (!S.cues.length) {
-    list.append(h('li', { class: 'cue-empty', text: 'No cues yet. Add a cue to build the show, then hit GO.' }));
-  }
-
-  S.cues.forEach((cue, index) => {
-    const missing = cue.trackId && !trackName(cue.trackId);
-    const hasActive = activeCueIds.has(cue.id);
-    const li = h('li', {
-      class: [
-        'cue',
-        index === S.cuePos ? 'next' : '',
-        cue.id === S.showCueId ? 'current' : '',
-        hasActive ? 'playing' : '',
-      ]
-        .filter(Boolean)
-        .join(' '),
-      'data-index': index,
-    });
-
-    li.append(
-      h('div', { class: 'cue-num', text: index + 1 }),
-      h(
-        'div',
-        { class: 'cue-main' },
-        h(
-          'div',
-          { class: 'cue-title' },
-          h('span', { class: 'cue-label', text: cue.label || `Q${index + 1}` }),
-          h('span', {
-            class: 'cue-file',
-            text: missing ? `⚠ missing: ${cue.trackName || 'file'}` : cue.trackName || trackName(cue.trackId) || '—',
-          })
-        ),
-        cueSubtitle(cue) ? h('div', { class: 'cue-sub', text: cueSubtitle(cue) }) : null
-      ),
-      h(
-        'div',
-        { class: 'cue-actions' },
-        h('button', { class: 'icon', title: 'Play this cue now', onclick: () => fireCue(cue) }, '▶'),
-        hasActive
-          ? h(
-              'button',
-              {
-                class: 'icon danger',
-                title: 'Stop this cue',
-                onclick: () => stopCue(cue),
-              },
-              '■'
-            )
-          : null,
-        h('button', { class: 'icon', title: 'Edit cue', onclick: () => openCueEditor(cue, index) }, '✎'),
-        h('button', { class: 'icon', title: 'Move up', onclick: () => moveCue(index, -1) }, '↑'),
-        h('button', { class: 'icon', title: 'Move down', onclick: () => moveCue(index, 1) }, '↓'),
-        h(
-          'button',
-          { class: 'icon danger', title: 'Delete cue', onclick: () => deleteCue(index) },
-          '✕'
-        )
-      )
-    );
-    list.append(li);
-  });
-
-  list.scrollTop = scroll;
-  const next = S.cues[S.cuePos];
-  $('#cuePos').textContent = next
-    ? `NEXT · ${next.label || `Q${S.cuePos + 1}`}`
-    : S.cues.length
-      ? 'END OF SHOW'
-      : 'NO CUES';
-  $('#goCue').textContent = next ? next.label || `Q${S.cuePos + 1}` : '—';
-  $('#cueCount').textContent = `${S.cues.length} cue${S.cues.length === 1 ? '' : 's'}`;
-}
-
-function go() {
-  if (!S.cues.length) {
-    toast('Add a cue first');
-    return;
-  }
-  if (S.cuePos >= S.cues.length) {
-    toast('End of show — press Back to re-arm');
-    return;
-  }
-  const cue = S.cues[S.cuePos];
-  if (!fireCue(cue)) return;
-  S.cuePos = Math.min(S.cues.length, S.cuePos + 1);
-  saveShow();
-  renderCues();
-  flashGo();
-  setTimeout(() => scrollToNext(), 30);
-}
-
-function back() {
-  if (!S.cues.length) return;
-  S.cuePos = Math.max(0, S.cuePos - 1);
-  saveShow();
-  renderCues();
-}
-
-function fireCue(cue) {
-  if (!cue.trackId) {
-    toast('This cue has no sound attached', 'error');
-    return false;
-  }
-  if (!engine.hasBuffer(cue.trackId)) {
-    toast(`“${cue.trackName || trackName(cue.trackId) || 'Sound'}” is still loading`, 'error');
-    return false;
-  }
-  engine.unlock();
-  try {
-    engine.play({
-      trackId: cue.trackId,
-      name: cue.trackName || trackName(cue.trackId) || 'Cue',
-      cueId: cue.id,
-      cueLabel: cue.label,
-      gain: cue.volume ?? 1,
-      fadeIn: cue.fadeIn ?? 0,
-      loop: !!cue.loop,
-      fadeOut: cue.fadeOut ?? 0.5,
-    });
-  } catch (err) {
-    toast(`Could not play cue: ${err.message}`, 'error');
-    return false;
-  }
-  S.showCueId = cue.id;
-  requestState();
-  renderCues();
-  return true;
-}
-
-function stopCue(cue) {
-  engine.stopWhere((inst) => inst.cueId === cue.id, cue.fadeOut ?? 0.15);
-  renderCues();
-}
-
-function moveCue(index, direction) {
-  const target = index + direction;
-  if (target < 0 || target >= S.cues.length) return;
-  const tmp = S.cues[index];
-  S.cues[index] = S.cues[target];
-  S.cues[target] = tmp;
-  if (S.cuePos === index) S.cuePos = target;
-  else if (S.cuePos === target) S.cuePos = index;
-  saveShow();
-  renderCues();
-}
-
-function deleteCue(index) {
-  S.cues.splice(index, 1);
-  if (index < S.cuePos) S.cuePos -= 1;
-  S.cuePos = clamp(S.cuePos, 0, S.cues.length);
-  saveShow();
-  renderCues();
-}
-
-function openCueEditor(cue = null, index = null) {
-  S.editingIndex = index;
-  S.editingId = cue?.id || crypto.randomUUID();
-  const editing = cue || {
-    label: `Q${S.cues.length + 1}`,
-    trackId: '',
-    trackName: '',
-    notes: '',
-    fadeIn: 0.1,
-    fadeOut: 0.5,
-    volume: 1,
-    loop: false,
-  };
-
-  $('#cueDialogTitle').textContent = index === null ? 'New cue' : 'Edit cue';
-  $('#fLabel').value = editing.label || '';
-  $('#fFilter').value = '';
-  $('#fFadeIn').value = editing.fadeIn ?? 0.1;
-  $('#fFadeOut').value = editing.fadeOut ?? 0.5;
-  $('#fLoop').checked = !!editing.loop;
-  $('#fVolume').value = Math.round((editing.volume ?? 1) * 100);
-  $('#fVolumeVal').textContent = `${Math.round((editing.volume ?? 1) * 100)}%`;
-  $('#fNotes').value = editing.notes || '';
-  buildTrackOptions('', editing.trackId);
-
-  const dialog = $('#cueDialog');
-  if (!dialog.open) dialog.showModal();
-  setTimeout(() => $('#fLabel').select(), 40);
-}
-
-function buildTrackOptions(filter, selectedId) {
-  const select = $('#fTrack');
-  const q = (filter || '').trim().toLowerCase();
-  select.replaceChildren();
-
-  const tracks = S.library.filter(
-    (t) => !q || `${t.name} ${t.folder}`.toLowerCase().includes(q)
-  );
-  for (const track of tracks) {
-    const label = `${track.name}${track.folder ? `  ·  ${track.folder}` : ''}`;
-    const option = new Option(label, track.id);
-    option.selected = track.id === selectedId;
-    select.append(option);
-  }
-
-  if (selectedId && !tracks.some((t) => t.id === selectedId)) {
-    const option = new Option('⚠ missing sound', selectedId);
-    option.selected = true;
-    select.append(option);
-  }
-  if (!select.options.length) {
-    const option = new Option('No sounds in the library yet', '');
-    option.disabled = true;
-    select.append(option);
-  }
-}
-
-function submitCue(event) {
-  event.preventDefault();
-  const trackId = $('#fTrack').value;
-  if (!trackId) {
-    toast('Pick a sound for this cue', 'error');
-    return;
-  }
-  const track = S.library.find((t) => t.id === trackId);
-  const volume = clamp(Number($('#fVolume').value) / 100, 0, 1.5);
-  const cue = {
-    id: S.editingId || crypto.randomUUID(),
-    label: $('#fLabel').value.trim() || `Q${S.cues.length + 1}`,
-    trackId,
-    trackName: track?.name || '',
-    notes: $('#fNotes').value.trim(),
-    fadeIn: clamp(Number($('#fFadeIn').value) || 0, 0, 30),
-    fadeOut: clamp(Number($('#fFadeOut').value) || 0, 0, 30),
-    volume,
-    loop: $('#fLoop').checked,
-  };
-
-  if (S.editingIndex === null || S.editingIndex === undefined) S.cues.push(cue);
-  else S.cues[S.editingIndex] = cue;
-
-  $('#cueDialog').close();
-  saveShow();
-  renderCues();
-  toast(`Saved ${cue.label}`);
 }
 
 // ---- Now playing --------------------------------------------------------
@@ -735,7 +883,7 @@ function createNpCard(inst) {
       'div',
       { class: 'np-head' },
       h('span', { class: 'np-name', text: inst.name }),
-      inst.cueLabel ? h('span', { class: 'np-cue', text: inst.cueLabel }) : null
+      inst.scene ? h('span', { class: 'np-scene', text: inst.scene }) : null
     ),
     h('div', { class: 'np-progress' }, fill),
     h('div', { class: 'np-meta' }, time, loop),
@@ -784,14 +932,10 @@ function syncPlaying() {
     pad.classList.toggle('playing', activeTracks.has(trackId));
   }
 
-  const sig = list
-    .map((inst) => inst.cueId || '')
-    .filter(Boolean)
-    .sort()
-    .join(',');
-  if (sig !== lastCueSig) {
-    lastCueSig = sig;
-    renderCues();
+  const sig = sceneSignature();
+  if (sig !== lastSceneSig) {
+    lastSceneSig = sig;
+    renderScenes();
   }
 }
 
@@ -821,22 +965,16 @@ function setMaster(value) {
 function panic() {
   const active = engine.list().length;
   engine.stopAll(0.6);
-  S.showCueId = null;
   requestState();
-  renderCues();
+  renderScenes();
   if (active) toast(`Faded out ${active} sound${active === 1 ? '' : 's'}`);
 }
 
 function flashGo() {
-  const btn = $('#goBtn');
+  const btn = $('#nextSceneBtn');
   btn.classList.remove('flash');
   void btn.offsetWidth;
   btn.classList.add('flash');
-}
-
-function scrollToNext() {
-  const row = $(`#cueList .cue[data-index="${S.cuePos}"]`);
-  row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 // ---- Pairing / misc -----------------------------------------------------
@@ -893,7 +1031,7 @@ async function revealLibrary() {
   }
 }
 
-// ---- Importing soundboards ----------------------------------------------
+// ---- Importing ----------------------------------------------------------
 
 function pickZip() {
   $('#zipInput').click();
@@ -901,7 +1039,7 @@ function pickZip() {
 
 function setImporting(on) {
   S.importing = on;
-  for (const id of ['#importBtn', '#emptyImportBtn']) {
+  for (const id of ['#importBtn', '#emptyImportBtn', '#emptySceneImportBtn']) {
     const btn = $(id);
     if (!btn) continue;
     btn.disabled = on;
@@ -912,7 +1050,7 @@ function setImporting(on) {
 async function importZipFile(file) {
   if (!file) return false;
   if (!/\.zip$/i.test(file.name)) {
-    toast('Soundboards must be .zip files', 'error');
+    toast('Scene packs must be .zip files', 'error');
     return false;
   }
   if (S.importing) {
@@ -935,22 +1073,35 @@ async function importZipFile(file) {
     }
     if (!res.ok) throw new Error(data.error || `Import failed (${res.status})`);
 
-    S.board = data.board;
-    try {
-      localStorage.setItem('soundy.board', S.board);
-    } catch {
-      /* ignore */
-    }
+    const imported = (Array.isArray(data.scenes) ? data.scenes : []).filter(
+      (scene) => scene && scene.id
+    );
     S.libSig = '';
     await loadLibrary();
+    if (imported.length) {
+      S.sceneId = imported[0].id;
+      ensureScene();
+      persistScene();
+      renderScenes();
+      renderPads();
+      requestState();
+    }
+
     const skipped = data.skipped ? ` · ${data.skipped} skipped` : '';
-    toast(`Imported ${data.imported} sound${data.imported === 1 ? '' : 's'} into “${data.board}”${skipped}`);
+    const where =
+      imported.length > 1
+        ? `${imported.length} scenes`
+        : `“${imported[0]?.name || 'Imported'}”`;
+    toast(
+      `Imported ${data.imported} sound${data.imported === 1 ? '' : 's'} into ${where}${skipped}`
+    );
     return true;
   } catch (err) {
     toast(err.message || 'Import failed', 'error');
     return false;
   } finally {
     setImporting(false);
+    syncPlaying();
   }
 }
 
@@ -961,16 +1112,34 @@ async function importFiles(files) {
   }
 }
 
-function showAllBoards() {
-  S.board = '__all__';
+function showAllSounds() {
+  S.sceneId = ALL_SOUNDS;
   $('#padSearch').value = '';
-  try {
-    localStorage.setItem('soundy.board', S.board);
-  } catch {
-    /* ignore */
-  }
+  persistScene();
+  renderScenes();
   renderPads();
-  syncPlaying();
+  requestState();
+}
+
+async function seedScenesFromFolders() {
+  if (S.scenes.length || !S.library.length) return;
+  const groups = new Map();
+  for (const track of S.library) {
+    const root = track.folder ? track.folder.split('/')[0] : '';
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(track.id);
+  }
+  const scenes = [...groups.entries()]
+    .map(([folder, tracks]) => ({
+      id: newSceneId(),
+      name: folder || 'Library',
+      tracks,
+    }))
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    );
+  const saved = await saveScenes(scenes, { selectId: scenes[0]?.id || ALL_SOUNDS });
+  if (saved) toast(`Created ${scenes.length} scene${scenes.length === 1 ? '' : 's'} from folders`);
 }
 
 function hasFiles(event) {
@@ -998,13 +1167,13 @@ window.soundyImportZip = pickZip;
 // ---- Events -------------------------------------------------------------
 
 function bindUI() {
-  $('#goBtn').addEventListener('click', () => {
+  $('#nextSceneBtn').addEventListener('click', () => {
     engine.unlock();
-    go();
+    nextScene();
   });
-  $('#backBtn').addEventListener('click', () => {
+  $('#prevSceneBtn').addEventListener('click', () => {
     engine.unlock();
-    back();
+    previousScene();
   });
   $('#panicBtn').addEventListener('click', () => {
     engine.unlock();
@@ -1021,23 +1190,36 @@ function bindUI() {
   $('#revealBtn').addEventListener('click', revealLibrary);
   $('#emptyRevealBtn').addEventListener('click', revealLibrary);
 
+  $('#newSceneBtn').addEventListener('click', () => openSceneDialog());
+  $('#emptyNewSceneBtn').addEventListener('click', () => openSceneDialog());
+  $('#editSoundsBtn').addEventListener('click', () => {
+    const scene = activeScene();
+    if (scene) openSceneDialog(scene);
+  });
+  $('#editSoundsEmptyBtn').addEventListener('click', () => {
+    const scene = activeScene();
+    if (scene) openSceneDialog(scene);
+  });
+  $('#sceneForm').addEventListener('submit', submitScene);
+  $('#pickFilter').addEventListener('input', renderPickList);
+  $('#pickClearBtn').addEventListener('click', () => {
+    pickSelected.clear();
+    renderPickList();
+  });
+  $('#sceneDeleteBtn').addEventListener('click', deleteFromDialog);
+  for (const btn of document.querySelectorAll('[data-close-dialog]')) {
+    btn.addEventListener('click', () => btn.closest('dialog')?.close());
+  }
+
   $('#importBtn').addEventListener('click', pickZip);
   $('#emptyImportBtn').addEventListener('click', pickZip);
-  $('#showAllBtn').addEventListener('click', showAllBoards);
+  $('#emptySceneImportBtn').addEventListener('click', pickZip);
+  $('#seedScenesBtn').addEventListener('click', seedScenesFromFolders);
+  $('#showAllBtn').addEventListener('click', showAllSounds);
   $('#zipInput').addEventListener('change', async (event) => {
     const files = [...event.target.files];
     event.target.value = '';
     if (files.length) await importFiles(files);
-  });
-  $('#boardSelect').addEventListener('change', (event) => {
-    S.board = event.target.value;
-    try {
-      localStorage.setItem('soundy.board', S.board);
-    } catch {
-      /* ignore */
-    }
-    renderPads();
-    syncPlaying();
   });
 
   let dragDepth = 0;
@@ -1066,28 +1248,11 @@ function bindUI() {
     if (files.length) await importFiles(files);
   });
 
-  $('#addCueBtn').addEventListener('click', () => {
-    engine.unlock();
-    openCueEditor(null, null);
-  });
-
   $('#stopAllBtn').addEventListener('click', () => {
     engine.unlock();
     const count = engine.list().length;
     engine.stopAll(0.4);
     if (count) toast(`Stopped ${count} sound${count === 1 ? '' : 's'}`);
-  });
-
-  $('#cueForm').addEventListener('submit', submitCue);
-  $('#cueCancel').addEventListener('click', () => $('#cueDialog').close());
-  $('#fVolume').addEventListener('input', (event) => {
-    $('#fVolumeVal').textContent = `${event.target.value}%`;
-  });
-  $('#fFilter').addEventListener('input', (event) => {
-    buildTrackOptions(event.target.value, $('#fTrack').value);
-  });
-  $('#fTrack').addEventListener('change', () => {
-    $('#fFilter').value = '';
   });
 
   $('#padSearch').addEventListener('input', () => {
@@ -1098,20 +1263,20 @@ function bindUI() {
   document.addEventListener('keydown', (event) => {
     const tag = event.target.tagName;
     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-    if ($('#cueDialog').open || $('#pairDialog').open) return;
+    if ($('#pairDialog').open || $('#sceneDialog').open) return;
     if (typing) return;
 
-    if (event.code === 'Space') {
+    if (event.code === 'Space' || event.key === ' ') {
       event.preventDefault();
       engine.unlock();
-      go();
+      nextScene();
     } else if (event.key === 'Escape') {
       event.preventDefault();
       engine.unlock();
       panic();
     } else if (event.key === 'Backspace') {
       event.preventDefault();
-      back();
+      previousScene();
     }
   });
 

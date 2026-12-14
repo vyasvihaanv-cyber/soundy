@@ -172,7 +172,7 @@ function paintEmpty() {
       'Open Soundy on the laptop. Every sound that plays will appear here with its own fader.';
   } else {
     $('#emptyTitle').textContent = 'No sounds playing';
-    $('#emptyText').textContent = 'Trigger a cue or pad on the laptop and its fader will appear here.';
+    $('#emptyText').textContent = 'Trigger a pad on the laptop and its fader will appear here.';
   }
 }
 
@@ -182,8 +182,8 @@ function createCard(track) {
   const iid = track.iid;
 
   const name = h('h2', { class: 'track-name', text: track.name || 'Untitled' });
-  const cue = h('span', { class: 'cue', text: track.cueLabel || '' });
-  cue.hidden = !track.cueLabel;
+  const scene = h('span', { class: 'scene-tag', text: track.scene || '' });
+  scene.hidden = !track.scene;
 
   const pos = h('span', { class: 'pos', text: '0:00' });
   const dur = h('span', { class: 'dur', text: '/ 0:00' });
@@ -196,7 +196,7 @@ function createCard(track) {
   const card = {
     iid,
     name,
-    cue,
+    scene,
     pos,
     dur,
     loopTag,
@@ -241,7 +241,7 @@ function createCard(track) {
   card.el = h(
     'article',
     { class: 'track', 'data-iid': iid },
-    h('div', { class: 'track-head' }, name, cue),
+    h('div', { class: 'track-head' }, name, scene),
     h('div', { class: 'time' }, pos, dur, loopTag),
     h('div', { class: 'bar' }, bar),
     h('div', { class: 'track-body' }, fader.el),
@@ -285,8 +285,8 @@ function renderTracks(tracks) {
     }
 
     card.name.textContent = track.name || 'Untitled';
-    card.cue.hidden = !track.cueLabel;
-    card.cue.textContent = track.cueLabel || '';
+    card.scene.hidden = !track.scene;
+    card.scene.textContent = track.scene || '';
     card.muted = !!track.muted;
     applyMuted(card);
     card.el.classList.remove('stopping');
@@ -387,7 +387,7 @@ function applyState(payload) {
     runtime.clear();
     renderTracks([]);
     setStatus(ws && ws.readyState === 1 ? 'waiting' : 'closed');
-    $('#nextCue').textContent = 'NEXT —';
+    $('#nextScene').textContent = 'NEXT —';
     $('#showInfo').textContent = '';
     paintEmpty();
     return;
@@ -412,15 +412,16 @@ function applyState(payload) {
   renderTracks(payload.tracks || []);
   setStatus('live');
 
-  const next = payload.nextCue;
-  $('#nextCue').textContent = next
+  const next = payload.nextScene;
+  $('#nextScene').textContent = next
     ? `NEXT ${next.label}`
-    : payload.cueTotal
-      ? 'END OF SHOW'
-      : 'NO CUES';
+    : payload.scene && payload.scene.total
+      ? 'END OF SCENES'
+      : 'NO SCENES';
 
   const live = (payload.tracks || []).length;
-  $('#showInfo').textContent = `${live} live · ${payload.libraryCount || 0} sounds`;
+  const current = payload.scene || {};
+  $('#showInfo').textContent = `${live} live · ${current.label || 'All sounds'}`;
 }
 
 // ---- Playhead tick ------------------------------------------------------

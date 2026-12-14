@@ -24,11 +24,11 @@
     </div>
 
     <div class="transport">
-      <button id="goBtn" class="go" title="Play the next cue (Space)">
-        <span class="go-word">GO</span>
-        <span id="goCue" class="go-cue">—</span>
+      <button id="nextSceneBtn" class="go" title="Go to the next scene (Space)">
+        <span class="go-word">NEXT</span>
+        <span id="nextSceneName" class="go-sub">—</span>
       </button>
-      <button id="backBtn" class="btn ghost" title="Re-arm the previous cue (Backspace)">◀ Back</button>
+      <button id="prevSceneBtn" class="btn ghost" title="Go back a scene (Backspace)">◀ Prev</button>
       <button id="panicBtn" class="btn panic" title="Fade everything out (Esc)">PANIC <kbd>esc</kbd></button>
     </div>
 
@@ -46,46 +46,59 @@
   </header>
 
   <main>
-    <section class="panel cues-panel">
+    <section class="panel scenes-panel">
       <div class="panel-head">
-        <h2>CUE LIST</h2>
-        <span id="cuePos" class="next-chip">—</span>
+        <h2>SCENES</h2>
+        <span id="scenePos" class="next-chip">—</span>
         <span class="spacer"></span>
-        <button id="addCueBtn" class="btn small">+ Add cue</button>
+        <button id="newSceneBtn" class="btn small primary">+ Scene</button>
+        <button id="importBtn" class="btn small">Import .zip</button>
       </div>
-      <ol id="cueList" class="cue-list"></ol>
+      <ol id="sceneList" class="scene-list"></ol>
       <div class="panel-foot">
         <button id="stopAllBtn" class="btn small danger">Stop all sounds</button>
-        <span id="cueCount" class="foot-note"></span>
+        <span id="sceneCount" class="foot-note"></span>
       </div>
     </section>
 
     <section class="panel pads-panel">
       <div class="panel-head">
         <h2>PADS</h2>
+        <span id="padScene" class="next-chip">All sounds</span>
         <span id="padCount" class="foot-note">0 sounds</span>
         <span class="spacer"></span>
-        <button id="importBtn" class="btn small">Import .zip</button>
         <button id="revealBtn" class="btn small icon-btn" title="Open library folder">📂</button>
       </div>
       <div class="pads-tools">
-        <select id="boardSelect" class="board-select" aria-label="Choose soundboard"></select>
         <input id="padSearch" class="search" type="search" placeholder="Filter sounds…" aria-label="Filter sounds">
+        <button id="editSoundsBtn" class="btn small" title="Choose which sounds are in this scene">Edit sounds</button>
       </div>
       <div id="pads" class="pads"></div>
       <div id="padsEmpty" class="empty" hidden>
         <p><strong>No sounds yet.</strong></p>
-        <p>Drop a <strong>.zip</strong> soundboard here, import one, or copy folders into the library folder.</p>
+        <p>Drop a <strong>.zip</strong> here, import one, or copy audio files into the library folder.</p>
         <div class="empty-actions">
           <button id="emptyImportBtn" class="btn primary">Import .zip</button>
           <button id="emptyRevealBtn" class="btn">Open library folder</button>
         </div>
         <p id="libraryPath" class="foot-note"></p>
       </div>
+      <div id="noScenes" class="empty" hidden>
+        <p><strong>No scenes yet.</strong></p>
+        <p>Scenes are your ordered cue list. Create one and pick its sounds, or import a <strong>.zip</strong> — each subfolder becomes a scene.</p>
+        <div class="empty-actions">
+          <button id="emptyNewSceneBtn" class="btn primary">+ New scene</button>
+          <button id="emptySceneImportBtn" class="btn">Import .zip</button>
+          <button id="seedScenesBtn" class="btn">Use library folders</button>
+        </div>
+      </div>
       <div id="padsNoMatch" class="empty compact" hidden>
-        <p><strong>No sounds here.</strong></p>
-        <p id="noMatchText">Try another soundboard or clear the filter.</p>
-        <button id="showAllBtn" class="btn small">Show all soundboards</button>
+        <p><strong id="noMatchTitle">No sounds here.</strong></p>
+        <p id="noMatchText">Try another scene or clear the filter.</p>
+        <div class="empty-actions">
+          <button id="editSoundsEmptyBtn" class="btn small primary">Edit sounds</button>
+          <button id="showAllBtn" class="btn small">Show all sounds</button>
+        </div>
       </div>
       <input id="zipInput" type="file" accept=".zip,application/zip" hidden>
     </section>
@@ -100,6 +113,29 @@
       <div id="npEmpty" class="np-empty">Nothing playing.<br><span>Sounds you trigger show up here.</span></div>
     </aside>
   </main>
+
+  <dialog id="sceneDialog" class="dialog scene-dialog">
+    <form id="sceneForm" method="dialog">
+      <h2 id="sceneDialogTitle">New scene</h2>
+      <label class="field">
+        <span>Scene name</span>
+        <input id="sceneName" type="text" maxlength="60" autocomplete="off" spellcheck="false" placeholder="Opening">
+      </label>
+      <div class="pick-tools">
+        <input id="pickFilter" class="search" type="search" placeholder="Filter sounds…" aria-label="Filter library sounds">
+        <button id="pickClearBtn" class="btn small" type="button">Clear</button>
+      </div>
+      <div id="pickList" class="pick-list"></div>
+      <p id="pickEmpty" class="foot-note" hidden>No sounds in the library yet. Import a .zip first.</p>
+      <div class="dialog-actions">
+        <span id="pickCount" class="foot-note">0 sounds</span>
+        <button id="sceneDeleteBtn" class="btn small danger" type="button" hidden>Delete scene</button>
+        <span class="spacer"></span>
+        <button class="btn" type="button" data-close-dialog>Cancel</button>
+        <button id="sceneSaveBtn" class="btn primary" type="submit">Save scene</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="pairDialog" class="dialog pair-dialog">
     <form method="dialog">
@@ -125,36 +161,8 @@
     </form>
   </dialog>
 
-  <dialog id="cueDialog" class="dialog">
-    <form id="cueForm">
-      <h2 id="cueDialogTitle">New cue</h2>
-      <div class="row">
-        <label>Cue label
-          <input id="fLabel" maxlength="40" placeholder="Q1" autocomplete="off" required>
-        </label>
-        <label>Volume
-          <span class="range-wrap"><input id="fVolume" type="range" min="0" max="150" step="1" value="100"><span id="fVolumeVal">100%</span></span>
-        </label>
-      </div>
-      <label>Sound
-        <input id="fFilter" type="search" placeholder="Type to filter the library…" autocomplete="off">
-        <select id="fTrack" size="7" required></select>
-      </label>
-      <div class="row three">
-        <label>Fade in (s)<input id="fFadeIn" type="number" min="0" max="30" step="0.1" value="0.1"></label>
-        <label>Fade out (s)<input id="fFadeOut" type="number" min="0" max="30" step="0.1" value="0.5"></label>
-        <label class="check"><input id="fLoop" type="checkbox"> Loop</label>
-      </div>
-      <label>Notes<textarea id="fNotes" rows="2" maxlength="500" placeholder="e.g. wait for door slam"></textarea></label>
-      <div class="dialog-actions">
-        <button id="cueCancel" class="btn" type="button">Cancel</button>
-        <button class="btn primary" type="submit">Save cue</button>
-      </div>
-    </form>
-  </dialog>
-
   <div id="dropOverlay" class="drop-overlay" hidden>
-    <div class="drop-card">Drop a <strong>.zip</strong> soundboard to import</div>
+    <div class="drop-card">Drop a <strong>.zip</strong> to import — each subfolder becomes a scene</div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

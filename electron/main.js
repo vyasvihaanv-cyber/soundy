@@ -20,7 +20,6 @@ let srv = null;
 let win = null;
 let blocker = null;
 let libraryDir = null;
-let dataDir = null;
 let quitting = false;
 
 function resolveLibraryDir() {
@@ -31,11 +30,9 @@ function resolveLibraryDir() {
 
 async function startServer() {
   fs.mkdirSync(libraryDir, { recursive: true });
-  fs.mkdirSync(dataDir, { recursive: true });
   srv = await createSoundyServer({
     port: Number(process.env.SOUNDY_PORT || 4400),
     libraryDir,
-    dataDir,
     openPath: (dir) => shell.openPath(dir),
   });
 }
@@ -78,8 +75,8 @@ function aboutDialog() {
     title: `About ${APP_NAME}`,
     message: `${APP_NAME} ${app.getVersion()}`,
     detail:
-      'Instant-cue soundboard for drama sound technicians.\n\n' +
-      `Library: ${libraryDir}\nShow data: ${dataDir}\n\n` +
+      'Scene-based soundboard for drama sound technicians.\n\n' +
+      `Library: ${libraryDir}\n\n` +
       'Repository: github.com/vyasvihaanv-cyber/soundy',
     buttons: ['OK'],
   });
@@ -89,14 +86,7 @@ function buildMenu() {
   const template = [
     {
       label: 'File',
-      submenu: [
-        {
-          label: 'Open show folder',
-          click: () => shell.openPath(dataDir),
-        },
-        { type: 'separator' },
-        { role: 'quit' },
-      ],
+      submenu: [{ role: 'quit' }],
     },
     {
       label: 'Show',
@@ -107,7 +97,7 @@ function buildMenu() {
           click: () => shell.openPath(libraryDir),
         },
         {
-          label: 'Import soundboard (.zip)…',
+          label: 'Import scene pack (.zip)…',
           accelerator: 'CmdOrCtrl+I',
           click: () =>
             win && win.webContents.executeJavaScript('window.soundyImportZip && window.soundyImportZip()'),
@@ -163,7 +153,6 @@ function buildMenu() {
 
 app.whenReady().then(async () => {
   libraryDir = resolveLibraryDir();
-  dataDir = path.join(app.getPath('userData'), 'data');
 
   try {
     await startServer();

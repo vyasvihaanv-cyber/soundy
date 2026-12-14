@@ -5,12 +5,11 @@ const http = require('http');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
-const { Library } = require('./library');
-const { readJson, writeJson } = require('./store');
-const { MAX_IMPORT_BYTES, sanitizeBoardName, saveUpload, importZip, tempZipPath } = require('./import');
+const { Library, trackId } = require('./library');
+const { SceneStore } = require('./scenes');
+const { MAX_IMPORT_BYTES, saveUpload, importZip, tempZipPath } = require('./import');
 
 const ROOT = path.join(__dirname, '..');
 const DEFAULT_PORT = 4400;
@@ -67,52 +66,19 @@ function lanAddress() {
   return candidates[0]?.address || '127.0.0.1';
 }
 
-function str(value, max = 200) {
-  return String(value ?? '').slice(0, max);
-}
-
-function num(value, fallback, min, max) {
-  const n = Number(value);
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
-}
-
-function sanitizeShow(input) {
-  const src = input && typeof input === 'object' ? input : {};
-  const cues = Array.isArray(src.cues)
-    ? src.cues.slice(0, 500).map((c) => ({
-        id: str(c?.id, 80) || crypto.randomUUID(),
-        label: str(c?.label, 40),
-        trackId: str(c?.trackId, 100),
-        trackName: str(c?.trackName, 200),
-        notes: str(c?.notes, 500),
-        fadeIn: num(c?.fadeIn, 0.1, 0, 30),
-        fadeOut: num(c?.fadeOut, 0.5, 0, 30),
-        volume: num(c?.volume, 1, 0, 1.5),
-        loop: !!c?.loop,
-      }))
-    : [];
-  const position = Math.min(
-    cues.length,
-    Math.max(0, Math.floor(num(src.position, 0, 0, cues.length)))
-  );
-  return { version: 1, cues, position };
-}
-
 async function createSoundyServer(options = {}) {
   const libraryDir = path.resolve(options.libraryDir || path.join(ROOT, 'library'));
-  const dataDir = path.resolve(options.dataDir || path.join(ROOT, 'data'));
   const host = options.host || '0.0.0.0';
   const basePort = Number(options.port || DEFAULT_PORT);
   const openPath = typeof options.openPath === 'function' ? options.openPath : null;
 
   fs.mkdirSync(libraryDir, { recursive: true });
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  const showPath = path.join(dataDir, 'show.json');
-  let show = sanitizeShow(readJson(showPath, { cues: [], position: 0 }));
 
   const library = new Library(libraryDir);
   await library.scan();
+
+  const scenes = new SceneStore(libraryDir);
+  scenes.load();
 
   let actualPort = basePort;
   let lanUrl = '';
@@ -189,7 +155,6 @@ async function createSoundyServer(options = {}) {
     }
     res.json({
       libraryDir,
-      dataDir,
       port: actualPort,
       lanUrl,
       version: require('../package.json').version,
@@ -208,7 +173,23 @@ async function createSoundyServer(options = {}) {
   });
 
   app.get('/api/library', (req, res) => {
-    res.json({ tracks: library.files });
+    res.json({ tracks: library.files, scenes: scenes.list() });
+  });
+
+  app.put('/api/scenes', express.json({ limit: '512kb' }), (req, res) => {
+    const input = req.body && req.body.scenes;
+    if (!Array.isArray(input)) {
+      res.status(400).json({ error: 'Expected { scenes: [...] }' });
+      return;
+    }
+    try {
+      const saved = scenes.replace(input);
+      broadcast(null, { type: 'scenes', payload: saved });
+      res.json({ ok: true, scenes: saved });
+    } catch (err) {
+      console.error('[scenes]', err);
+      res.status(500).json({ error: 'Could not save scenes' });
+    }
   });
 
   app.get('/api/audio/:id', (req, res) => {
@@ -220,20 +201,6 @@ async function createSoundyServer(options = {}) {
     res.sendFile(library.absPath(file), (err) => {
       if (err && !res.headersSent) res.status(404).end();
     });
-  });
-
-  app.get('/api/show', (req, res) => {
-    res.json(show);
-  });
-
-  app.put('/api/show', express.json({ limit: '2mb' }), (req, res) => {
-    show = sanitizeShow(req.body);
-    try {
-      writeJson(showPath, show);
-    } catch (err) {
-      console.error('[show] save failed:', err);
-    }
-    res.json({ ok: true, show });
   });
 
   app.get('/api/pairing', async (req, res) => {
@@ -257,7 +224,7 @@ async function createSoundyServer(options = {}) {
 
   app.post('/api/import', async (req, res) => {
     if (importing) {
-      res.status(409).json({ error: 'Another soundboard is still importing' });
+      res.status(409).json({ error: 'Another import is still running' });
       return;
     }
     const declared = Number(req.headers['content-length'] || 0);
@@ -274,11 +241,31 @@ async function createSoundyServer(options = {}) {
         res.status(400).json({ error: 'The upload was empty' });
         return;
       }
-      const board = sanitizeBoardName(req.query.name);
-      const result = await importZip({ uploadPath, libraryDir, board });
+      const result = await importZip({ uploadPath, libraryDir, name: req.query.name });
       await library.scan();
+
+      // Imported folders become scenes in the manual list; a same-named scene
+      // grows instead of being duplicated.
+      const added = scenes.addImported(
+        result.scenes.map((scene) => ({
+          name: scene.name,
+          trackIds: (scene.files || []).map((rel) => trackId(rel)),
+        }))
+      );
+      const summary = result.scenes.map((scene, index) => {
+        const entry = added[index];
+        return {
+          id: entry ? entry.id : null,
+          name: scene.name,
+          imported: scene.imported,
+          created: entry ? entry.created : false,
+          added: entry ? entry.added : 0,
+        };
+      });
+
       broadcast(null, { type: 'library', payload: library.files });
-      res.json({ ok: true, ...result });
+      broadcast(null, { type: 'scenes', payload: scenes.list() });
+      res.json({ ok: true, scenes: summary, imported: result.imported, skipped: result.skipped });
     } catch (err) {
       console.error('[import]', err.message);
       if (!res.headersSent) {
@@ -340,6 +327,7 @@ async function createSoundyServer(options = {}) {
     } else {
       clearTimeout(clearTimer);
       sendTo(ws, { type: 'library', payload: library.files });
+      sendTo(ws, { type: 'scenes', payload: scenes.list() });
       sendTo(ws, { type: 'state', payload: latestState });
     }
     notifyClients();
@@ -449,7 +437,7 @@ async function createSoundyServer(options = {}) {
     wss,
     library,
     libraryDir,
-    dataDir,
+    scenes,
     pairing,
     rescan,
     close,

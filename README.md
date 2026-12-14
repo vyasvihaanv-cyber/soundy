@@ -1,31 +1,33 @@
 # Soundy
 
-A soundboard built for drama sound technicians. Every sound is decoded into memory,
-so cues start on the same audio frame as the keypress — then your phone becomes a
-live mixer that knows exactly what is playing.
+A scene-based soundboard built for drama sound technicians. Every sound is decoded
+into memory, so pads start on the same audio frame as the click — then your phone
+becomes a live mixer that knows exactly what is playing.
 
 ![Soundy show control](docs/desktop.jpg)
 
 ## What it does
 
+- **A scene list you build.** Create each scene yourself, name it, and tick the
+  sounds it holds. Drag the order with the ↑ ↓ buttons — **Next** / **Prev** walks
+  that order cue by cue. A sound can appear in more than one scene.
 - **Instant playback.** The whole library is fetched and decoded into Web Audio
-  buffers when Soundy starts. Firing a cue allocates nothing at show time; playback
-  begins immediately, with sample-accurate start times and no loading spinner.
-- **Pads and soundboards.** Every file in the library becomes a pad. Subfolders
-  become soundboards, and a `.zip` of audio can be imported in one step — each zip
-  becomes its own board. The board picker and filter keep large libraries usable.
-- **Cue list.** Ordered, persistent theatre cues with label, notes, fades, loop and
-  per-cue volume. **GO** (space bar) fires the next cue and advances; **Back**
-  re-arms. Cues survive restarts, including the next-cue position.
+  buffers when Soundy starts. Firing a pad allocates nothing at show time;
+  playback begins immediately, with sample-accurate start times and no spinner.
+- **One-step scene packs.** Import a `.zip` and each top-level folder inside it
+  becomes a scene, already filled with that folder's sounds. Audio at the root of
+  the zip becomes a scene named after the zip, and importing into a scene that
+  already exists adds the new sounds to it.
 - **Phone mixer.** Scan the QR from **Pair phone**, and any phone on the same
-  Wi-Fi opens a mixer that lists every live track with its position and a fader of
-  its own. Volume, mute and stop commands go back to the laptop over WebSockets.
+  Wi-Fi opens a mixer that lists every live track with its position, scene and a
+  fader of its own. Volume, mute and stop commands go back to the laptop over
+  WebSockets.
 - **Android app.** The same mixer in a tiny native wrapper that remembers the
   laptop address, reopens the mixer on launch, reconnects itself and keeps the
   screen awake. Scan the APK QR in the pairing dialog to install it directly.
 - **Panic.** One key (Esc) fades every live sound out over 600 ms while leaving
   master volume intact.
-- **Show persistence.** Cue lists save to disk on every change.
+- **Memory.** The selected scene and master volume are remembered on the laptop.
 
 ![Phone mixer](docs/mixer.jpg)
 
@@ -75,47 +77,88 @@ the build downloads a minimal build-tools + platform into `.android-sdk/`
 automatically. On other platforms set `ANDROID_SDK_ROOT` with build-tools and a
 platform installed.
 
-## Importing soundboards
+## Building scenes
 
-- **Import .zip** in the pads header, **Show → Import soundboard**, or drag a zip
+Scenes are created by hand. Nothing is generated from library folders on a rescan.
+
+1. Click **+ Scene**, give it a name (for example `Act 1`), then tick the sounds it
+   holds. The picker lists the whole library with each sound's folder underneath.
+   Filter the list if it is long. **Save scene** adds it to the end of the list.
+2. Click a scene in the list to load its pads. Pads stay in library order.
+3. Use the buttons that appear on a scene row:
+   - **↑ ↓** move it earlier or later in the show order.
+   - **✎** renames it or changes its sounds.
+   - **✕** deletes the scene. The audio files stay in the library.
+4. **Edit sounds** in the pads header edits the scene you are looking at. **All
+   sounds** is a browse-everything view and is not part of the show order.
+
+On a brand-new library with no scenes, the empty state offers **Use library
+folders** — a one-click starting point that makes one scene per top-level folder.
+It only ever runs when you press it, and you can reorder or delete the results.
+
+A sound can belong to several scenes (an overture, a doorbell that recurs). The
+library is watched, so adding or removing audio files updates the pads while
+Soundy runs, but it never changes your scene list or its order.
+
+## Importing scenes
+
+- **Import .zip** in the scenes header, **Show → Import scene pack**, or drag a zip
   onto the window.
-- Every zip becomes a board named after the file. A single wrapper folder inside
-  the zip (`Act 1/...`) is stripped, so files land directly on the board.
-- Mac metadata (`__MACOSX`, dotfiles) and non-audio files are skipped.
-- Zip contents are extracted to a staging folder first; a bad zip never leaves the
-  real library half-written.
-- Loose folders dropped straight into the library folder also become boards. Files
-  at the top level appear as **Library**.
-- Files added, removed or changed while Soundy runs are picked up automatically.
-  **F5** forces a rescan.
+- Each top-level folder in the zip becomes a scene filled with that folder's
+  sounds:
+
+  ```text
+  Packed Show.zip
+    Opening/        -> scene "Opening"
+      Door slam.wav
+      Doorbell.mp3
+    Finale/         -> scene "Finale"
+      Curtain call.mp3
+  ```
+
+- If the zip wraps everything in one container folder, that wrapper is removed
+  when it is named after the zip, has a generic name (`Audio`, `Scenes`, …), or
+  holds several scene folders.
+- Audio files at the root of the zip become one scene named after the zip.
+- Folders with the same name as an existing scene add their sounds to it;
+  same-named files are replaced. New scene names are appended to the end of the
+  list, so drag them into place.
+- Mac metadata (`__MACOSX`, dotfiles), hidden folders and non-audio files are
+  skipped. Zip contents are staged first, so a bad archive never leaves the real
+  library half-written.
+- Imported scene names are cleaned up for Windows, and reserved names are made
+  safe.
 
 Supported: `.wav`, `.mp3`, `.ogg`, `.oga`, `.opus`, `.flac`, `.m4a`, `.aac`, `.webm`.
 Anything Chromium can decode works; files that fail are marked `⚠` on their pad.
 
 ## Using it in a show
 
-1. Put all show audio in `library/`, ideally one subfolder or zip per scene.
-2. Build the cue list with **+ Add cue**: pick a sound, a label (`Q1`, `LX 12`, …),
-   optional fades, loop and volume.
+1. Build and order the scene list. Put each part of the show in its own scenes, or
+   import a zip of folders and drag the scenes into order.
+2. Click the first scene. Its pads fill the pads panel.
 3. Open **Pair phone** and scan either QR code. Keep the phone on the same Wi-Fi as
    the laptop.
-4. Hit **GO** (or space) as the show runs. Watch the phone for live tracks and ride
-   individual faders — no need to lean over the laptop.
-5. **Esc** is panic: everything fades out.
+4. Fire pads as the scene runs. Press **Next** (or space) when the show moves on;
+   **Prev** (or Backspace) goes back. The phone shows the current scene and what is
+   coming next.
+5. Watch the phone for live tracks and ride individual faders — no need to lean
+   over the laptop.
+6. **Esc** is panic: everything fades out.
 
 | Key | Action |
 | --- | --- |
-| Space | GO — fire next cue |
-| Backspace | Back — re-arm previous cue |
+| Space | Next scene |
+| Backspace | Previous scene |
 | Esc | Panic — fade everything out |
 | F5 | Rescan the library |
 
 ## How instant playback works
 
 On load the desktop fetches each library file and calls `decodeAudioData`, keeping
-the PCM in memory. Playing a cue creates an `AudioBufferSourceNode → GainNode →
+the PCM in memory. Playing a pad creates an `AudioBufferSourceNode → GainNode →
 master` chain and calls `start(ctx.currentTime + 0.005)`. No media element, no
-streaming, no seek. Fades and per-track volume are scheduled on the gain parameter,
+streaming, no seek. Per-track volume and fades are scheduled on the gain parameter,
 so phone fader moves are smooth ramps rather than stepped updates.
 
 The desktop renderer disables Chromium background throttling and the main process
@@ -129,8 +172,9 @@ window is not focused.
 - Phones only need the same LAN. Nothing leaves the network and no cloud service is
   involved.
 - The desktop is the audio source of truth. It broadcasts a state snapshot
-  (master, live tracks with positions, next cue) at 1 Hz and whenever something
-  changes. The server caches the latest snapshot for late-joining phones.
+  (master, live tracks with positions and scenes, current scene, next scene) at
+  1 Hz and whenever something changes. The server caches the latest snapshot for
+  late-joining phones.
 - Mixer commands are `gain`, `mute`, `stop` and `master`, relayed to the desktop.
 - If the laptop drops off, the phone shows **WAITING FOR LAPTOP** and reconnects
   automatically when it returns.
@@ -141,28 +185,30 @@ often blocks peer-to-peer traffic).
 
 ## Where things live
 
-- `library/` — audio files (dev runs; ignored by git). Subfolders are boards.
-- Show data — cue list and position, saved as `show.json`:
-  - dev: `./data/show.json`
-  - app: `%APPDATA%/Soundy/data/show.json` (menu **File → Open show folder**)
-- Package builds use `Music/Soundy` as the library when no `SOUNDY_LIBRARY` is set.
+- `library/` — audio files (dev runs; ignored by git). Subfolders are still useful
+  for keeping files tidy: the sound picker shows each file's folder, and **Use
+  library folders** can build scenes from them once.
+- `library/.soundy/scenes.json` — the ordered scene list. It lives next to the
+  audio, so copying the library folder carries the scenes with it.
+- Packaged builds use `Music/Soundy` as the library when no `SOUNDY_LIBRARY` is set.
+- The selected scene and master volume are stored in the desktop's local storage.
 - `release/soundy-mixer.apk` — built APK, served to phones and bundled in EXEs.
 
 ## Project layout
 
-```
+```text
 electron/   Electron main process: embedded server, window, menus, power blocker
-server/     Express + ws server: library scan/watch, zip import, audio, show store
-desktop/    Technician UI: pads, cue list, now-playing rail, Web Audio engine
+server/     Express + ws server: library scan/watch, scenes, zip import, pairing
+desktop/    Technician UI: scene list, pads, now-playing rail, Web Audio engine
 mixer/      Phone mixer: custom touch faders, live track cards, wake lock
 android/    Android WebView shell (manifest, activity, resources)
 scripts/    Icon generation and the Gradle-free APK builder
 build/      Generated app icons (electron-builder resources)
 ```
 
-REST: `/api/library`, `/api/audio/:id` (with Range support), `/api/show` (GET/PUT),
-`/api/import` (POST zip), `/api/pairing` (both QRs), `/api/info`, `/api/reveal`,
-`/soundy-mixer.apk`.
+REST: `/api/library`, `/api/scenes` (PUT the ordered list), `/api/audio/:id` (with
+Range support), `/api/import` (POST zip), `/api/pairing` (both QRs), `/api/info`,
+`/api/reveal`, `/soundy-mixer.apk`.
 WebSocket: `/ws?role=desktop` and `/ws?role=mixer`.
 
 ## Development scripts
@@ -190,9 +236,9 @@ are attached to the workflow run.
 ## Roadmap ideas
 
 - Output device picker (route to a USB interface via `setSinkId`)
-- Crossfades and multi-point fades
-- Cue groups / act tabs and printable cue sheets
-- Remote GO with a hold-to-confirm gesture
+- Duplicate a scene as a starting point for the next one
+- Scene crossfades and per-scene default gains
+- Phone scene jumping or remote Next
 - Waveform scrubbing and trim points
 
 ## License

@@ -45,7 +45,7 @@ export class AudioEngine {
     return entry;
   }
 
-  play({ trackId, name, cueId = null, cueLabel = null, gain = 1, fadeIn = 0.01, loop = false, fadeOut = 0.5 }) {
+  play({ trackId, name, scene = null, sceneKey = null, gain = 1, fadeIn = 0.01, loop = false, fadeOut = 0.5 }) {
     const entry = this.buffers.get(trackId);
     if (!entry) throw new Error('sound is not decoded yet');
 
@@ -68,8 +68,8 @@ export class AudioEngine {
       iid: ++this.seq,
       trackId,
       name: name || 'Untitled',
-      cueId,
-      cueLabel,
+      scene,
+      sceneKey,
       source,
       gainNode,
       gain: target,
