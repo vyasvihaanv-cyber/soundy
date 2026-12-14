@@ -11,7 +11,12 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="logo" aria-hidden="true"></span>
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="#ffb454"/>
+        <rect x="8" y="12" width="3" height="8" rx="1.5" fill="#1c1204"/>
+        <rect x="14" y="8" width="3" height="16" rx="1.5" fill="#1c1204"/>
+        <rect x="20" y="14" width="3" height="6" rx="1.5" fill="#1c1204"/>
+      </svg>
       <div>
         <h1>SOUNDY</h1>
         <small>SHOW CONTROL</small>
@@ -60,16 +65,29 @@
         <h2>PADS</h2>
         <span id="padCount" class="foot-note">0 sounds</span>
         <span class="spacer"></span>
-        <input id="padSearch" class="search" type="search" placeholder="Filter sounds…" aria-label="Filter sounds">
+        <button id="importBtn" class="btn small">Import .zip</button>
         <button id="revealBtn" class="btn small icon-btn" title="Open library folder">📂</button>
+      </div>
+      <div class="pads-tools">
+        <select id="boardSelect" class="board-select" aria-label="Choose soundboard"></select>
+        <input id="padSearch" class="search" type="search" placeholder="Filter sounds…" aria-label="Filter sounds">
       </div>
       <div id="pads" class="pads"></div>
       <div id="padsEmpty" class="empty" hidden>
         <p><strong>No sounds yet.</strong></p>
-        <p>Drop audio files into the library folder, then they appear here and are decoded for instant playback.</p>
-        <button id="emptyRevealBtn" class="btn">Open library folder</button>
+        <p>Drop a <strong>.zip</strong> soundboard here, import one, or copy folders into the library folder.</p>
+        <div class="empty-actions">
+          <button id="emptyImportBtn" class="btn primary">Import .zip</button>
+          <button id="emptyRevealBtn" class="btn">Open library folder</button>
+        </div>
         <p id="libraryPath" class="foot-note"></p>
       </div>
+      <div id="padsNoMatch" class="empty compact" hidden>
+        <p><strong>No sounds here.</strong></p>
+        <p id="noMatchText">Try another soundboard or clear the filter.</p>
+        <button id="showAllBtn" class="btn small">Show all soundboards</button>
+      </div>
+      <input id="zipInput" type="file" accept=".zip,application/zip" hidden>
     </section>
 
     <aside class="panel nowplaying">
@@ -86,8 +104,17 @@
   <dialog id="pairDialog" class="dialog pair-dialog">
     <form method="dialog">
       <h2>Connect a phone</h2>
-      <p class="dialog-note">Scan this with a phone on the same Wi-Fi. The mixer shows every live track and its own fader.</p>
-      <div id="pairQr" class="qr-wrap"><div class="qr-skeleton"></div></div>
+      <p class="dialog-note">Scan with a phone on the same Wi-Fi. The mixer shows every live track and gives each its own fader. The Android app remembers the laptop, reconnects itself and keeps the screen awake.</p>
+      <div class="pair-qrs">
+        <figure class="pair-qr">
+          <div id="pairQr" class="qr-wrap"><div class="qr-skeleton"></div></div>
+          <figcaption>Browser mixer</figcaption>
+        </figure>
+        <figure class="pair-qr" id="pairAppWrap" hidden>
+          <div id="pairAppQr" class="qr-wrap"><div class="qr-skeleton"></div></div>
+          <figcaption>Android app (.apk)</figcaption>
+        </figure>
+      </div>
       <code id="pairUrl" class="pair-url">…</code>
       <div class="dialog-actions">
         <span id="pairMixers" class="foot-note"></span>
@@ -125,6 +152,10 @@
       </div>
     </form>
   </dialog>
+
+  <div id="dropOverlay" class="drop-overlay" hidden>
+    <div class="drop-card">Drop a <strong>.zip</strong> soundboard to import</div>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 

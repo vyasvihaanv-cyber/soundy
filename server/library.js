@@ -53,15 +53,17 @@ class Library {
       const ext = path.extname(rel).toLowerCase();
       const name = path.basename(rel, ext);
       const folder = path.posix.dirname(rel);
+      const id = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12);
       files.push({
-        id: crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12),
+        id,
         rel,
         name,
         folder: folder === '.' ? '' : folder,
+        board: folder === '.' ? '' : folder.split('/')[0],
         ext: ext.slice(1),
         bytes: stat.size,
         modified: stat.mtimeMs,
-        url: `/api/audio/${crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)}`,
+        url: `/api/audio/${id}`,
       });
     }
     files.sort((a, b) =>

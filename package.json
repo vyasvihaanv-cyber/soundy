@@ -5,9 +5,19 @@
   "description": "Instant-cue soundboard for drama sound technicians, with a phone mixer remote.",
   "main": "electron/main.js",
   "type": "commonjs",
+  "author": {
+    "name": "Vihaan Vyas",
+    "email": "vyasvihaanv-cyber@users.noreply.github.com"
+  },
   "scripts": {
     "start": "electron .",
-    "server": "node server/standalone.js"
+    "server": "node server/standalone.js",
+    "icons": "node scripts/gen-icons.js",
+    "apk": "node scripts/gen-icons.js && node scripts/build-apk.js",
+    "pack": "node scripts/gen-icons.js && electron-builder --dir",
+    "dist": "node scripts/gen-icons.js && node scripts/build-apk.js && electron-builder --win",
+    "dist:installer": "node scripts/gen-icons.js && node scripts/build-apk.js && electron-builder --win nsis",
+    "dist:portable": "node scripts/gen-icons.js && node scripts/build-apk.js && electron-builder --win portable"
   },
   "license": "MIT",
   "private": true,
@@ -15,9 +25,61 @@
     "chokidar": "^6.0.1",
     "express": "^4.22.3",
     "qrcode": "^1.5.4",
-    "ws": "^8.23.2"
+    "ws": "^8.23.2",
+    "yauzl": "^3.2.0"
   },
   "devDependencies": {
-    "electron": "^45.7.0"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.vyasvihaan.soundy",
+    "productName": "Soundy",
+    "copyright": "Copyright © 2026 Vihaan Vyas",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "desktop/**/*",
+      "mixer/**/*",
+      "package.json",
+      "!**/*.map"
+    ],
+    "extraResources": [
+      {
+        "from": "release/soundy-mixer.apk",
+        "to": "soundy-mixer.apk"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "Soundy",
+      "artifactName": "Soundy-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Soundy-Portable-${version}.${ext}"
+    }
   }
 }

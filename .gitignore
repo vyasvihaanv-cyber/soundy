@@ -10,5 +10,10 @@ data/
 library/*
 !library/.gitkeep
 
+# Android build toolchain and intermediates
+.android-sdk/
+.android-build/
+*.keystore
+
 # Electron build output
 release/

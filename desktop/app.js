@@ -44,6 +44,8 @@ const S = {
   editingId: null,
   libSig: '',
   libInitialized: false,
+  board: '__all__',
+  importing: false,
 };
 
 const padEls = new Map();
@@ -61,8 +63,10 @@ let pairUrlCache = '';
 async function init() {
   try {
     S.master = clamp(Number(localStorage.getItem('soundy.master') ?? 0.8), 0, 1);
+    S.board = localStorage.getItem('soundy.board') || '__all__';
   } catch {
     S.master = 0.8;
+    S.board = '__all__';
   }
   engine.setMaster(S.master);
   paintMaster();
@@ -308,12 +312,41 @@ function updatePadMeta(trackId, ok) {
   }
 }
 
+function boardList() {
+  const counts = new Map();
+  for (const track of S.library) {
+    const board = track.board || '';
+    counts.set(board, (counts.get(board) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => ({ name, count, label: name || 'Library' }))
+    .sort((a, b) =>
+      a.name === '' ? -1 : b.name === '' ? 1 : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    );
+}
+
+function renderBoards() {
+  const select = $('#boardSelect');
+  const boards = boardList();
+  select.replaceChildren(new Option(`All soundboards (${S.library.length})`, '__all__'));
+  for (const board of boards) {
+    select.append(new Option(`${board.label} (${board.count})`, board.name));
+  }
+  const exists = S.board === '__all__' || boards.some((b) => b.name === S.board);
+  if (!exists) S.board = '__all__';
+  select.value = S.board;
+}
+
 function renderPads() {
+  renderBoards();
   const wrap = $('#pads');
-  const query = $('#padSearch').value.trim().toLowerCase();
-  const list = S.library.filter(
-    (t) => !query || `${t.name} ${t.folder}`.toLowerCase().includes(query)
-  );
+  const search = $('#padSearch').value.trim();
+  const query = search.toLowerCase();
+  const list = S.library.filter((track) => {
+    if (S.board !== '__all__' && (track.board || '') !== S.board) return false;
+    if (query && !`${track.name} ${track.folder}`.toLowerCase().includes(query)) return false;
+    return true;
+  });
   wrap.replaceChildren();
   padEls.clear();
 
@@ -327,7 +360,7 @@ function renderPads() {
         title: `${track.name}${track.folder ? `\n${track.folder}` : ''}\nClick to play · click again to stop`,
       },
       h('span', { class: 'pad-name', text: track.name }),
-      h('span', { class: 'pad-folder', text: track.folder || 'library' }),
+      h('span', { class: 'pad-folder', text: track.folder || 'Library' }),
       h(
         'span',
         { class: 'pad-foot' },
@@ -340,12 +373,17 @@ function renderPads() {
     padEls.set(track.id, pad);
   }
 
-  $('#padCount').textContent = `${S.library.length} sound${S.library.length === 1 ? '' : 's'}`;
-  $('#padsEmpty').hidden = S.library.length > 0;
-
-  if (!S.library.length && S.libInitialized) {
-    $('#padsEmpty').hidden = false;
+  $('#padCount').textContent = `${list.length} sound${list.length === 1 ? '' : 's'}`;
+  const libraryEmpty = S.library.length === 0;
+  $('#padsEmpty').hidden = !libraryEmpty;
+  const noMatch = !libraryEmpty && list.length === 0;
+  $('#padsNoMatch').hidden = !noMatch;
+  if (noMatch) {
+    $('#noMatchText').textContent = search
+      ? `Nothing matches “${search}”.`
+      : 'This soundboard has no sounds. Try another one.';
   }
+  $('#showAllBtn').hidden = S.board === '__all__' && !search;
 }
 
 async function togglePad(trackId) {
@@ -808,6 +846,8 @@ async function openPair() {
   if (!dialog.open) dialog.showModal();
   paintLink();
   $('#pairQr').replaceChildren(h('div', { class: 'qr-skeleton' }));
+  $('#pairAppQr').replaceChildren(h('div', { class: 'qr-skeleton' }));
+  $('#pairAppWrap').hidden = true;
   $('#pairUrl').textContent = '…';
   try {
     const data = await (await fetch('/api/pairing')).json();
@@ -818,6 +858,15 @@ async function openPair() {
     img.className = 'qr';
     $('#pairQr').replaceChildren(img);
     $('#pairUrl').textContent = data.url;
+
+    if (data.appQr) {
+      const appImg = new Image();
+      appImg.src = data.appQr;
+      appImg.alt = 'QR code to download the Soundy Android app';
+      appImg.className = 'qr';
+      $('#pairAppQr').replaceChildren(appImg);
+      $('#pairAppWrap').hidden = false;
+    }
   } catch {
     $('#pairQr').textContent = 'Could not create pairing code';
     $('#pairUrl').textContent = '—';
@@ -844,6 +893,94 @@ async function revealLibrary() {
   }
 }
 
+// ---- Importing soundboards ----------------------------------------------
+
+function pickZip() {
+  $('#zipInput').click();
+}
+
+function setImporting(on) {
+  S.importing = on;
+  for (const id of ['#importBtn', '#emptyImportBtn']) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.disabled = on;
+    btn.textContent = on ? 'Importing…' : 'Import .zip';
+  }
+}
+
+async function importZipFile(file) {
+  if (!file) return false;
+  if (!/\.zip$/i.test(file.name)) {
+    toast('Soundboards must be .zip files', 'error');
+    return false;
+  }
+  if (S.importing) {
+    toast('An import is already running');
+    return false;
+  }
+
+  setImporting(true);
+  try {
+    const res = await fetch(`/api/import?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      /* non-JSON error */
+    }
+    if (!res.ok) throw new Error(data.error || `Import failed (${res.status})`);
+
+    S.board = data.board;
+    try {
+      localStorage.setItem('soundy.board', S.board);
+    } catch {
+      /* ignore */
+    }
+    S.libSig = '';
+    await loadLibrary();
+    const skipped = data.skipped ? ` · ${data.skipped} skipped` : '';
+    toast(`Imported ${data.imported} sound${data.imported === 1 ? '' : 's'} into “${data.board}”${skipped}`);
+    return true;
+  } catch (err) {
+    toast(err.message || 'Import failed', 'error');
+    return false;
+  } finally {
+    setImporting(false);
+  }
+}
+
+async function importFiles(files) {
+  for (const file of files) {
+    const ok = await importZipFile(file);
+    if (!ok) break;
+  }
+}
+
+function showAllBoards() {
+  S.board = '__all__';
+  $('#padSearch').value = '';
+  try {
+    localStorage.setItem('soundy.board', S.board);
+  } catch {
+    /* ignore */
+  }
+  renderPads();
+  syncPlaying();
+}
+
+function hasFiles(event) {
+  return !!event.dataTransfer && [...event.dataTransfer.types].includes('Files');
+}
+
+function showDropOverlay(show) {
+  $('#dropOverlay').hidden = !show;
+}
+
 function toast(message, kind = 'info') {
   const el = $('#toast');
   el.textContent = message;
@@ -856,6 +993,7 @@ function toast(message, kind = 'info') {
 
 window.soundyToast = toast;
 window.soundyOpenPair = openPair;
+window.soundyImportZip = pickZip;
 
 // ---- Events -------------------------------------------------------------
 
@@ -882,6 +1020,51 @@ function bindUI() {
   $('#pairCopy').addEventListener('click', copyPairLink);
   $('#revealBtn').addEventListener('click', revealLibrary);
   $('#emptyRevealBtn').addEventListener('click', revealLibrary);
+
+  $('#importBtn').addEventListener('click', pickZip);
+  $('#emptyImportBtn').addEventListener('click', pickZip);
+  $('#showAllBtn').addEventListener('click', showAllBoards);
+  $('#zipInput').addEventListener('change', async (event) => {
+    const files = [...event.target.files];
+    event.target.value = '';
+    if (files.length) await importFiles(files);
+  });
+  $('#boardSelect').addEventListener('change', (event) => {
+    S.board = event.target.value;
+    try {
+      localStorage.setItem('soundy.board', S.board);
+    } catch {
+      /* ignore */
+    }
+    renderPads();
+    syncPlaying();
+  });
+
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    showDropOverlay(true);
+  });
+  window.addEventListener('dragover', (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', (event) => {
+    if (!hasFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) showDropOverlay(false);
+  });
+  window.addEventListener('drop', async (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    showDropOverlay(false);
+    const files = [...event.dataTransfer.files];
+    if (files.length) await importFiles(files);
+  });
 
   $('#addCueBtn').addEventListener('click', () => {
     engine.unlock();

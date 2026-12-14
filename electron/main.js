@@ -107,6 +107,12 @@ function buildMenu() {
           click: () => shell.openPath(libraryDir),
         },
         {
+          label: 'Import soundboard (.zip)…',
+          accelerator: 'CmdOrCtrl+I',
+          click: () =>
+            win && win.webContents.executeJavaScript('window.soundyImportZip && window.soundyImportZip()'),
+        },
+        {
           label: 'Rescan library',
           accelerator: 'F5',
           click: () => srv && srv.rescan(),

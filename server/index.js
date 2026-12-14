@@ -10,9 +10,25 @@ const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { Library } = require('./library');
 const { readJson, writeJson } = require('./store');
+const { MAX_IMPORT_BYTES, sanitizeBoardName, saveUpload, importZip, tempZipPath } = require('./import');
 
 const ROOT = path.join(__dirname, '..');
 const DEFAULT_PORT = 4400;
+const APK_NAME = 'soundy-mixer.apk';
+
+function findApk() {
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, APK_NAME) : null,
+    path.join(ROOT, 'release', APK_NAME),
+  ].filter(Boolean);
+  return candidates.find((file) => {
+    try {
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  }) || null;
+}
 
 const MIME = {
   '.wav': 'audio/wav',
@@ -103,6 +119,8 @@ async function createSoundyServer(options = {}) {
   let heartbeat = null;
   let clearTimer = null;
   let latestState = null;
+  let importing = false;
+  const apkPath = findApk();
 
   const app = express();
   app.disable('x-powered-by');
@@ -138,13 +156,24 @@ async function createSoundyServer(options = {}) {
   }
 
   async function pairing() {
-    const url = `http://${lanAddress()}:${actualPort}/mixer`;
+    const base = `http://${lanAddress()}:${actualPort}`;
+    const url = `${base}/mixer`;
     const qr = await QRCode.toDataURL(url, {
       margin: 1,
-      width: 360,
+      width: 420,
       color: { dark: '#0e1116', light: '#ffffff' },
     });
-    return { url, qr, port: actualPort, mixers: countRole('mixer') };
+    let appUrl = null;
+    let appQr = null;
+    if (apkPath) {
+      appUrl = `${base}/${APK_NAME}`;
+      appQr = await QRCode.toDataURL(appUrl, {
+        margin: 1,
+        width: 420,
+        color: { dark: '#0e1116', light: '#ffffff' },
+      });
+    }
+    return { url, qr, appUrl, appQr, port: actualPort, mixers: countRole('mixer') };
   }
 
   const noCache = (res) => res.setHeader('Cache-Control', 'no-cache');
@@ -152,12 +181,29 @@ async function createSoundyServer(options = {}) {
   // ---- API ---------------------------------------------------------------
 
   app.get('/api/info', (req, res) => {
+    let apk = null;
+    try {
+      apk = apkPath ? { url: `/${APK_NAME}`, bytes: fs.statSync(apkPath).size } : null;
+    } catch {
+      apk = null;
+    }
     res.json({
       libraryDir,
       dataDir,
       port: actualPort,
       lanUrl,
       version: require('../package.json').version,
+      apk,
+    });
+  });
+
+  app.get(`/${APK_NAME}`, (req, res) => {
+    if (!apkPath) return res.status(404).json({ error: 'phone app not built' });
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="Soundy-Mixer.apk"`);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(apkPath, (err) => {
+      if (err && !res.headersSent) res.status(404).end();
     });
   });
 
@@ -206,6 +252,43 @@ async function createSoundyServer(options = {}) {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: String(err) });
+    }
+  });
+
+  app.post('/api/import', async (req, res) => {
+    if (importing) {
+      res.status(409).json({ error: 'Another soundboard is still importing' });
+      return;
+    }
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared > MAX_IMPORT_BYTES) {
+      res.status(413).json({ error: 'Zip is larger than the 1 GB limit' });
+      return;
+    }
+
+    importing = true;
+    const uploadPath = tempZipPath();
+    try {
+      const bytes = await saveUpload(req, uploadPath);
+      if (!bytes) {
+        res.status(400).json({ error: 'The upload was empty' });
+        return;
+      }
+      const board = sanitizeBoardName(req.query.name);
+      const result = await importZip({ uploadPath, libraryDir, board });
+      await library.scan();
+      broadcast(null, { type: 'library', payload: library.files });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      console.error('[import]', err.message);
+      if (!res.headersSent) {
+        res.status(err.code === 'TOO_LARGE' ? 413 : 400).json({
+          error: err.message || 'Could not import that zip',
+        });
+      }
+    } finally {
+      importing = false;
+      fs.promises.rm(uploadPath, { force: true }).catch(() => {});
     }
   });
 
