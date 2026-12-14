@@ -1,0 +1,14 @@
+{
+  "name": "soundy",
+  "productName": "Soundy",
+  "version": "0.1.0",
+  "description": "Instant-cue soundboard for drama sound technicians, with a phone mixer remote.",
+  "main": "electron/main.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "server": "node server/standalone.js"
+  },
+  "license": "MIT",
+  "private": true
+}

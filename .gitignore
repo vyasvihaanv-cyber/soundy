@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local show data
+data/
+library/*
+!library/.gitkeep
+
+# Electron build output
+release/
