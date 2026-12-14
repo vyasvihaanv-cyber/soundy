@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Soundy — Show Control</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ffb454'/%3E%3Crect x='8' y='12' width='3' height='8' rx='1.5' fill='%231c1204'/%3E%3Crect x='14' y='8' width='3' height='16' rx='1.5' fill='%231c1204'/%3E%3Crect x='20' y='14' width='3' height='6' rx='1.5' fill='%231c1204'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>SOUNDY</h1>
+        <small>SHOW CONTROL</small>
+      </div>
+    </div>
+
+    <div class="transport">
+      <button id="goBtn" class="go" title="Play the next cue (Space)">
+        <span class="go-word">GO</span>
+        <span id="goCue" class="go-cue">—</span>
+      </button>
+      <button id="backBtn" class="btn ghost" title="Re-arm the previous cue (Backspace)">◀ Back</button>
+      <button id="panicBtn" class="btn panic" title="Fade everything out (Esc)">PANIC <kbd>esc</kbd></button>
+    </div>
+
+    <div class="master">
+      <span class="master-label">MASTER</span>
+      <input id="masterFader" type="range" min="0" max="100" step="1" value="80" aria-label="Master volume">
+      <span id="masterVal" class="master-val">80%</span>
+    </div>
+
+    <div class="status">
+      <span id="loadStatus" class="load-status">Starting…</span>
+      <span class="chip"><span id="linkDot" class="dot"></span><span id="mixerCount">no mixers</span></span>
+      <button id="pairBtn" class="btn pair">Pair phone</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel cues-panel">
+      <div class="panel-head">
+        <h2>CUE LIST</h2>
+        <span id="cuePos" class="next-chip">—</span>
+        <span class="spacer"></span>
+        <button id="addCueBtn" class="btn small">+ Add cue</button>
+      </div>
+      <ol id="cueList" class="cue-list"></ol>
+      <div class="panel-foot">
+        <button id="stopAllBtn" class="btn small danger">Stop all sounds</button>
+        <span id="cueCount" class="foot-note"></span>
+      </div>
+    </section>
+
+    <section class="panel pads-panel">
+      <div class="panel-head">
+        <h2>PADS</h2>
+        <span id="padCount" class="foot-note">0 sounds</span>
+        <span class="spacer"></span>
+        <input id="padSearch" class="search" type="search" placeholder="Filter sounds…" aria-label="Filter sounds">
+        <button id="revealBtn" class="btn small icon-btn" title="Open library folder">📂</button>
+      </div>
+      <div id="pads" class="pads"></div>
+      <div id="padsEmpty" class="empty" hidden>
+        <p><strong>No sounds yet.</strong></p>
+        <p>Drop audio files into the library folder, then they appear here and are decoded for instant playback.</p>
+        <button id="emptyRevealBtn" class="btn">Open library folder</button>
+        <p id="libraryPath" class="foot-note"></p>
+      </div>
+    </section>
+
+    <aside class="panel nowplaying">
+      <div class="panel-head">
+        <h2>NOW PLAYING</h2>
+        <span class="spacer"></span>
+        <span id="npCount" class="foot-note"></span>
+      </div>
+      <div id="playingList" class="np-list"></div>
+      <div id="npEmpty" class="np-empty">Nothing playing.<br><span>Sounds you trigger show up here.</span></div>
+    </aside>
+  </main>
+
+  <dialog id="pairDialog" class="dialog pair-dialog">
+    <form method="dialog">
+      <h2>Connect a phone</h2>
+      <p class="dialog-note">Scan this with a phone on the same Wi-Fi. The mixer shows every live track and its own fader.</p>
+      <div id="pairQr" class="qr-wrap"><div class="qr-skeleton"></div></div>
+      <code id="pairUrl" class="pair-url">…</code>
+      <div class="dialog-actions">
+        <span id="pairMixers" class="foot-note"></span>
+        <span class="spacer"></span>
+        <button id="pairCopy" class="btn small" type="button">Copy link</button>
+        <button class="btn primary" value="close">Done</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cueDialog" class="dialog">
+    <form id="cueForm">
+      <h2 id="cueDialogTitle">New cue</h2>
+      <div class="row">
+        <label>Cue label
+          <input id="fLabel" maxlength="40" placeholder="Q1" autocomplete="off" required>
+        </label>
+        <label>Volume
+          <span class="range-wrap"><input id="fVolume" type="range" min="0" max="150" step="1" value="100"><span id="fVolumeVal">100%</span></span>
+        </label>
+      </div>
+      <label>Sound
+        <input id="fFilter" type="search" placeholder="Type to filter the library…" autocomplete="off">
+        <select id="fTrack" size="7" required></select>
+      </label>
+      <div class="row three">
+        <label>Fade in (s)<input id="fFadeIn" type="number" min="0" max="30" step="0.1" value="0.1"></label>
+        <label>Fade out (s)<input id="fFadeOut" type="number" min="0" max="30" step="0.1" value="0.5"></label>
+        <label class="check"><input id="fLoop" type="checkbox"> Loop</label>
+      </div>
+      <label>Notes<textarea id="fNotes" rows="2" maxlength="500" placeholder="e.g. wait for door slam"></textarea></label>
+      <div class="dialog-actions">
+        <button id="cueCancel" class="btn" type="button">Cancel</button>
+        <button class="btn primary" type="submit">Save cue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

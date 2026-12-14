@@ -10,5 +10,14 @@
     "server": "node server/standalone.js"
   },
   "license": "MIT",
-  "private": true
+  "private": true,
+  "dependencies": {
+    "chokidar": "^6.0.1",
+    "express": "^4.22.3",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
+  }
 }

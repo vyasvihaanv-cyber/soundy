@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0d10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Soundy Mixer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ffb454'/%3E%3Crect x='8' y='12' width='3' height='8' rx='1.5' fill='%231c1204'/%3E%3Crect x='14' y='8' width='3' height='16' rx='1.5' fill='%231c1204'/%3E%3Crect x='20' y='14' width='3' height='6' rx='1.5' fill='%231c1204'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div class="live">
+        <span id="dot" class="dot"></span>
+        <span id="conn">Connecting…</span>
+      </div>
+    </div>
+    <div class="master">
+      <span class="master-label">MASTER</span>
+      <div id="masterFader"></div>
+      <span id="masterVal" class="master-val">80%</span>
+    </div>
+  </header>
+
+  <main id="tracks" class="tracks"></main>
+
+  <div id="empty" class="empty">
+    <div class="empty-icon">◎</div>
+    <p id="emptyTitle">Waiting for Soundy…</p>
+    <p id="emptyText">Open Soundy on the laptop and scan the pairing code. Every sound that plays will appear here.</p>
+  </div>
+
+  <footer class="foot">
+    <div id="nextCue" class="next">NEXT —</div>
+    <div id="showInfo" class="show-info"></div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
