@@ -20,6 +20,9 @@ const ROOT = path.join(__dirname, '..');
   });
   console.log(`Soundy desktop: http://localhost:${srv.port}/`);
   console.log(`Phone mixer:    ${srv.lanUrl}`);
+  if (srv.discoveryPort) {
+    console.log(`Phone app:      finds this laptop automatically on the same Wi-Fi`);
+  }
 })().catch((err) => {
   console.error('Could not start Soundy:', err.message);
   process.exit(1);

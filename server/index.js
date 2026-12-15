@@ -9,6 +9,7 @@ const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { Library, trackId } = require('./library');
 const { SceneStore } = require('./scenes');
+const { createDiscovery } = require('./discovery');
 const { MAX_IMPORT_BYTES, saveUpload, importZip, tempZipPath } = require('./import');
 
 const ROOT = path.join(__dirname, '..');
@@ -86,7 +87,9 @@ async function createSoundyServer(options = {}) {
   let clearTimer = null;
   let latestState = null;
   let importing = false;
+  let discovery = null;
   const apkPath = findApk();
+  const version = require('../package.json').version;
 
   const app = express();
   app.disable('x-powered-by');
@@ -157,7 +160,8 @@ async function createSoundyServer(options = {}) {
       libraryDir,
       port: actualPort,
       lanUrl,
-      version: require('../package.json').version,
+      version,
+      discovery: discovery ? discovery.port : null,
       apk,
     });
   });
@@ -391,6 +395,19 @@ async function createSoundyServer(options = {}) {
   actualPort = chosen;
   lanUrl = `http://${lanAddress()}:${actualPort}/mixer`;
 
+  // The Android app probes for us on the LAN, so it does not need a typed IP.
+  if (options.discovery !== false) {
+    try {
+      discovery = await createDiscovery({
+        getInfo: () => ({ port: actualPort, version }),
+        log: (message) => console.log(`[discovery] ${message}`),
+      });
+    } catch (err) {
+      console.log(`[discovery] ${err.message}`);
+      discovery = null;
+    }
+  }
+
   library.watch((files) => {
     broadcast(null, { type: 'library', payload: files });
   });
@@ -413,6 +430,7 @@ async function createSoundyServer(options = {}) {
   async function close() {
     clearInterval(heartbeat);
     clearTimeout(clearTimer);
+    if (discovery) discovery.close();
     await library.close().catch(() => {});
     for (const client of wss.clients) {
       try {
@@ -443,6 +461,9 @@ async function createSoundyServer(options = {}) {
     close,
     get port() {
       return actualPort;
+    },
+    get discoveryPort() {
+      return discovery ? discovery.port : null;
     },
     get lanUrl() {
       return lanUrl;

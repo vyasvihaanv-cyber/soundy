@@ -43,20 +43,20 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background: rgba(12, 15, 19, .92);
   backdrop-filter: blur(10px);
 }
-.brand { display: flex; align-items: center; gap: 9px; min-width: 0; flex: none; }
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 0 1 auto; }
 .logo {
   width: 22px; height: 22px; flex: none; display: block;
 }
-.live { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.live > span:last-child { font-size: 10.5px; letter-spacing: .12em; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
+.live > span:last-child { font-size: 10.5px; letter-spacing: .12em; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim-2); flex: none; }
 .dot.on { background: var(--green); box-shadow: 0 0 9px rgba(94, 227, 154, .8); }
 .dot.warn { background: var(--amber); animation: blink 1.2s infinite; }
 @keyframes blink { 50% { opacity: .35; } }
 
-.master { display: flex; align-items: center; gap: 9px; margin-left: auto; min-width: 0; flex: 1; justify-content: flex-end; }
+.master { display: flex; align-items: center; gap: 9px; margin-left: auto; min-width: 0; flex: 0 1 auto; justify-content: flex-end; }
 .master-label { font-size: 9px; letter-spacing: .14em; color: var(--dim-2); flex: none; }
-.master .fader.horizontal { width: min(42vw, 240px); }
+.master .fader.horizontal { width: clamp(92px, 34vw, 240px); flex: 0 1 auto; min-width: 92px; }
 .master-val { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; width: 34px; text-align: right; flex: none; }
 
 /* ---- Faders ---- */
@@ -115,7 +115,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
   align-content: start;
   -webkit-overflow-scrolling: touch;
 }
-.tracks:empty { display: none; }
+/* Keep the empty track area in the flex column so the footer stays at the
+   bottom; the waiting overlay is drawn on top of it. */
 
 .track {
   display: flex;
@@ -188,9 +189,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .next { color: var(--amber); font-weight: 700; letter-spacing: .1em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60%; }
 .show-info { margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-@media (max-width: 380px) {
+@media (max-width: 479px) {
   .master-label { display: none; }
-  .master .fader.horizontal { width: 40vw; }
+  .master .fader.horizontal { width: min(38vw, 200px); }
   .tracks { grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 8px; padding: 10px; }
 }
 @media (min-width: 900px) {

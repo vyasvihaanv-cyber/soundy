@@ -151,9 +151,9 @@ function setStatus(kind) {
     label.textContent = 'LIVE';
   } else if (kind === 'waiting') {
     dot.classList.add('warn');
-    label.textContent = 'WAITING FOR LAPTOP';
+    label.textContent = 'WAITING';
   } else {
-    label.textContent = 'RECONNECTING…';
+    label.textContent = 'OFFLINE';
   }
 }
 

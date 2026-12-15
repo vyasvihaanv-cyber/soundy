@@ -22,9 +22,10 @@ becomes a live mixer that knows exactly what is playing.
   Wi-Fi opens a mixer that lists every live track with its position, scene and a
   fader of its own. Volume, mute and stop commands go back to the laptop over
   WebSockets.
-- **Android app.** The same mixer in a tiny native wrapper that remembers the
-  laptop address, reopens the mixer on launch, reconnects itself and keeps the
-  screen awake. Scan the APK QR in the pairing dialog to install it directly.
+- **Android app.** The same mixer in a tiny native wrapper. It finds the laptop
+  on the Wi-Fi by itself (so a new IP is never a problem), remembers it, reopens
+  the mixer on launch, reconnects itself and keeps the screen awake. Scan the APK
+  QR in the pairing dialog, or download it from **Releases**, to install it.
 - **Panic.** One key (Esc) fades every live sound out over 600 ms while leaving
   master volume intact.
 - **Memory.** The selected scene and master volume are remembered on the laptop.
@@ -44,8 +45,8 @@ Outputs:
 
 | File | What it is |
 | --- | --- |
-| `dist/Soundy-Setup-0.1.0.exe` | Installer. Adds a Start Menu shortcut and launches like any app. |
-| `dist/Soundy-Portable-0.1.0.exe` | Single portable executable. No install. |
+| `dist/Soundy-Setup-0.2.0.exe` | Installer. Adds a Start Menu shortcut and launches like any app. |
+| `dist/Soundy-Portable-0.2.0.exe` | Single portable executable. No install. |
 | `release/soundy-mixer.apk` | Android mixer app, also bundled into both Windows builds. |
 | `dist/win-unpacked/` | The unpacked app, useful for testing without installing. |
 
@@ -59,6 +60,10 @@ npm start           # full Electron app
 The builds are unsigned, so Windows may show a SmartScreen prompt the first time.
 Choose **More info → Run anyway**. The installer needs no admin rights.
 
+Prebuilt apps are attached to every
+[GitHub Release](https://github.com/vyasvihaanv-cyber/soundy/releases): the Windows
+installer, the portable EXE and the Android APK, with SHA-256 sums.
+
 ### Phone app
 
 ```bash
@@ -67,10 +72,24 @@ npm run apk
 
 The APK is written to `release/soundy-mixer.apk` and is served by the laptop at
 `/soundy-mixer.apk`. In **Pair phone** there are two QR codes: one opens the browser
-mixer, the other downloads the Android app. Android asks once for permission to
-install apps from that browser; after that the APK installs like any other app.
+mixer, the other downloads the Android app. The app is also attached to every
+[GitHub Release](https://github.com/vyasvihaanv-cyber/soundy/releases), which is the
+easiest way to install it over HTTPS (no laptop needed). Android asks once for
+permission to install apps from that browser; after that the APK installs like any
+other app.
+
 The app is a WebView shell, so it always runs the mixer from the laptop — update
-the desktop and the phone is up to date.
+the desktop and the phone is up to date. On launch it broadcasts a small probe on
+UDP 4401–4410 and connects to whichever Soundy answers, showing **Looking for
+Soundy on your Wi-Fi…** for a moment. If nothing answers, it tries the last address
+it used. The error screen has **Try again**, **Find laptop on Wi-Fi** and
+**Enter address**; the address shown in **Pair phone** can always be typed in.
+
+The phone needs Android 7 or later (minSdk 24) and a WebView recent enough for the
+mixer. If the app cannot reach the laptop, the laptop's firewall is the usual
+cause: allow Soundy (or Node, when running from source) on private networks. Guest
+Wi-Fi and networks that isolate clients block phone-to-laptop traffic even when
+both devices show full signal.
 
 Building the APK needs a JDK 17+ in `PATH`. On Windows, if no Android SDK is found,
 the build downloads a minimal build-tools + platform into `.android-sdk/`
@@ -137,8 +156,9 @@ Anything Chromium can decode works; files that fail are marked `⚠` on their pa
 1. Build and order the scene list. Put each part of the show in its own scenes, or
    import a zip of folders and drag the scenes into order.
 2. Click the first scene. Its pads fill the pads panel.
-3. Open **Pair phone** and scan either QR code. Keep the phone on the same Wi-Fi as
-   the laptop.
+3. Open **Pair phone**. On the phone, open the installed app — it finds the laptop
+   by itself. (Or scan the browser QR to use the mixer without installing anything.)
+   Keep the phone on the same Wi-Fi as the laptop.
 4. Fire pads as the scene runs. Press **Next** (or space) when the show moves on;
    **Prev** (or Backspace) goes back. The phone shows the current scene and what is
    coming next.
@@ -168,7 +188,9 @@ window is not focused.
 ## Phone remote
 
 - The embedded server listens on `0.0.0.0` (port 4400 by default, next free port if
-  busy) and serves the mixer at `/mixer`.
+  busy) and serves the mixer at `/mixer`. The Android app finds it through a UDP
+  probe on 4401–4410 and receives the current URL back, so DHCP changes do not
+  matter.
 - Phones only need the same LAN. Nothing leaves the network and no cloud service is
   involved.
 - The desktop is the audio source of truth. It broadcasts a state snapshot
@@ -181,7 +203,8 @@ window is not focused.
 
 If a phone cannot connect, allow Node/Electron through the Windows firewall for
 private networks, or check that both devices are on the same subnet (guest Wi-Fi
-often blocks peer-to-peer traffic).
+often blocks peer-to-peer traffic). The browser mixer is the quickest way to prove
+the laptop side works: if it opens on the phone, the app's **Try again** should too.
 
 ## Where things live
 
@@ -198,7 +221,7 @@ often blocks peer-to-peer traffic).
 
 ```text
 electron/   Electron main process: embedded server, window, menus, power blocker
-server/     Express + ws server: library scan/watch, scenes, zip import, pairing
+server/     Express + ws server: scan/watch, scenes, zip import, pairing, discovery
 desktop/    Technician UI: scene list, pads, now-playing rail, Web Audio engine
 mixer/      Phone mixer: custom touch faders, live track cards, wake lock
 android/    Android WebView shell (manifest, activity, resources)
@@ -210,6 +233,7 @@ REST: `/api/library`, `/api/scenes` (PUT the ordered list), `/api/audio/:id` (wi
 Range support), `/api/import` (POST zip), `/api/pairing` (both QRs), `/api/info`,
 `/api/reveal`, `/soundy-mixer.apk`.
 WebSocket: `/ws?role=desktop` and `/ws?role=mixer`.
+UDP discovery: `4401`–`4410` (the app probes, the laptop answers with its mixer URL).
 
 ## Development scripts
 
@@ -225,7 +249,9 @@ WebSocket: `/ws?role=desktop` and `/ws?role=mixer`.
 
 The APK is signed with a local debug key created at
 `.android-sdk/debug.keystore`. Keep that file if you want to ship updates that
-install over an existing copy.
+install over an existing copy. An APK built on a different machine has a different
+key, so Android may refuse the update with **App not installed**; uninstall the old
+Soundy Mixer once, then install the new one.
 
 ## Continuous builds
 

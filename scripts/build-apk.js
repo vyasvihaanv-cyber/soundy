@@ -12,6 +12,8 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const yazl = require('yazl');
+const yauzl = require('yauzl');
 
 const ROOT = path.join(__dirname, '..');
 const ANDROID = path.join(ROOT, 'android');
@@ -26,7 +28,7 @@ const BUILD_TOOLS_ZIP = 'https://dl.google.com/android/repository/build-tools_r3
 const PLATFORM_ZIP = 'https://dl.google.com/android/repository/platform-36_r02.zip';
 const MIN_SDK = 24;
 const TARGET_SDK = 34;
-const VERSION_CODE = 1;
+const VERSION_CODE = 2;
 const VERSION_NAME = require('../package.json').version;
 
 const MIN_API = MIN_SDK;
@@ -157,6 +159,49 @@ function walk(dir, filter, out = []) {
   return out;
 }
 
+// Android 11+ refuses APKs whose resources.arsc is deflated, and every
+// uncompressed entry must sit on a 4-byte boundary (zipalign). The JDK jar tool
+// always compresses, so the archive is written here instead: resources.arsc is
+// stored, everything else is deflated.
+const STORED_ENTRIES = new Set(['resources.arsc']);
+
+function writeZip(stage, out) {
+  return new Promise((resolve, reject) => {
+    const zip = new yazl.ZipFile();
+    for (const file of walk(stage, () => true)) {
+      const name = path.relative(stage, file).split(path.sep).join('/');
+      zip.addFile(file, name, { compress: !STORED_ENTRIES.has(name) });
+    }
+    const stream = fs.createWriteStream(out);
+    const fail = (err) => reject(err);
+    zip.outputStream.on('error', fail);
+    stream.on('error', fail);
+    stream.on('close', resolve);
+    zip.outputStream.pipe(stream);
+    zip.end();
+  });
+}
+
+// Reads each entry's compression method (0 = stored, 8 = deflated).
+function zipMethods(apk) {
+  return new Promise((resolve, reject) => {
+    yauzl.open(apk, { lazyEntries: true }, (err, zip) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      const methods = {};
+      zip.on('entry', (entry) => {
+        methods[entry.fileName] = entry.compressionMethod;
+        zip.readEntry();
+      });
+      zip.on('end', () => resolve(methods));
+      zip.on('error', reject);
+      zip.readEntry();
+    });
+  });
+}
+
 function keystore() {
   if (fs.existsSync(KEYSTORE)) return KEYSTORE;
   console.log('· creating a local signing key');
@@ -270,7 +315,7 @@ async function main() {
   run(jar, ['--extract', '--file', baseApk], { cwd: stage });
   fs.copyFileSync(path.join(dex, 'classes.dex'), path.join(stage, 'classes.dex'));
   const unaligned = path.join(gen, 'unaligned.apk');
-  run(jar, ['--create', '--file', unaligned, '--no-manifest', '-C', stage, '.']);
+  await writeZip(stage, unaligned);
 
   const aligned = path.join(gen, 'aligned.apk');
   run(zipalign, ['-f', '-p', '4', unaligned, aligned]);
@@ -301,6 +346,15 @@ async function main() {
   ]);
 
   run(java, ['-jar', signerJar, 'verify', '--print-certs', OUT_APK]);
+
+  const methods = await zipMethods(OUT_APK);
+  if (methods['resources.arsc'] !== 0) {
+    throw new Error('resources.arsc must be stored uncompressed for Android 11+ to install the APK');
+  }
+  if (methods['classes.dex'] == null || methods['AndroidManifest.xml'] == null) {
+    throw new Error('APK is missing classes.dex or AndroidManifest.xml');
+  }
+
   const size = fs.statSync(OUT_APK).size;
   console.log(`\nAPK ready: ${path.relative(ROOT, OUT_APK)} (${(size / 1024 / 1024).toFixed(2)} MB)`);
   console.log('Install it on the phone, or serve it from the laptop with npm start.');
