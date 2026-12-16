@@ -4,6 +4,12 @@ A scene-based soundboard built for drama sound technicians. Every sound is decod
 into memory, so pads start on the same audio frame as the click — then your phone
 becomes a live mixer that knows exactly what is playing.
 
+> **Pure-Rust rewrite (`0.3.0`):** `rust/` contains the native Rust implementation
+> (`soundyd` server, `soundy-desktop` egui/rodio app, `soundy-stress` harness, and
+> `soundy-android` NativeActivity mixer — no HTML/WebView). The legacy Node/Electron/WebView app
+> remains in place for reference. See [`rust/README.md`](rust/README.md).
+
+
 ![Soundy show control](docs/desktop.jpg)
 
 ## What it does

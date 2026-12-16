@@ -1,0 +1,30 @@
+[package]
+name = "soundy-android"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust Android mixer for Soundy (no WebView)"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+name = "soundy_android"
+
+[dependencies]
+soundy-core = { path = "../soundy-core", version = "0.3.0" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

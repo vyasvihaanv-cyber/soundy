@@ -1,0 +1,18 @@
+[package]
+name = "soundy-stress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Load and stress harness for Soundy"
+
+[dependencies]
+soundy-core = { path = "../soundy-core" }
+soundyd = { path = "../soundyd" }
+tokio = { workspace = true, features = ["process"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -17,3 +17,11 @@ library/*
 
 # Electron build output
 release/
+
+# Rust build output
+/rust/target/
+/rust/**/target/
+
+# Stress/temp reports
+stress-report.json
+rust/stress-report.json
