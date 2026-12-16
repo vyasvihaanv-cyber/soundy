@@ -21,6 +21,33 @@ fn default_fade_in() -> f32 {
     0.01
 }
 
+fn default_fade_out() -> f32 {
+    0.08
+}
+
+fn default_duck_depth() -> f32 {
+    0.25
+}
+
+/// Auto-ducking behavior when foreground voice/SFX cues trigger.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DuckRole {
+    #[default]
+    Normal,
+    MusicBed,
+    DuckOthers,
+}
+
+pub fn clean_hotkey(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(24).collect();
+    Some(clipped)
+}
+
 /// Per-sound playback defaults applied when triggering a pad.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +58,16 @@ pub struct TrackDefaults {
     pub looping: bool,
     #[serde(default = "default_fade_in")]
     pub fade_in: f32,
+    #[serde(default = "default_fade_out")]
+    pub fade_out: f32,
+    #[serde(default)]
+    pub delay_secs: f32,
+    #[serde(default)]
+    pub duck_role: DuckRole,
+    #[serde(default = "default_duck_depth")]
+    pub duck_depth: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
 }
 
 impl Default for TrackDefaults {
@@ -39,6 +76,11 @@ impl Default for TrackDefaults {
             gain: default_gain(),
             looping: false,
             fade_in: default_fade_in(),
+            fade_out: default_fade_out(),
+            delay_secs: 0.0,
+            duck_role: DuckRole::Normal,
+            duck_depth: default_duck_depth(),
+            hotkey: None,
         }
     }
 }
@@ -55,15 +97,42 @@ impl TrackDefaults {
         } else {
             0.01
         };
+        let fade_out = if self.fade_out.is_finite() {
+            self.fade_out.clamp(0.0, 10.0)
+        } else {
+            0.08
+        };
+        let delay_secs = if self.delay_secs.is_finite() {
+            self.delay_secs.clamp(0.0, 30.0)
+        } else {
+            0.0
+        };
+        let duck_depth = if self.duck_depth.is_finite() {
+            self.duck_depth.clamp(0.05, 1.0)
+        } else {
+            0.25
+        };
         Self {
             gain,
             looping: self.looping,
             fade_in,
+            fade_out,
+            delay_secs,
+            duck_role: self.duck_role,
+            duck_depth,
+            hotkey: self.hotkey.as_deref().and_then(clean_hotkey),
         }
     }
 
     pub fn is_default(&self) -> bool {
-        (self.gain - 1.0).abs() < 0.001 && !self.looping && (self.fade_in - 0.01).abs() < 0.001
+        (self.gain - 1.0).abs() < 0.001
+            && !self.looping
+            && (self.fade_in - 0.01).abs() < 0.001
+            && (self.fade_out - 0.08).abs() < 0.001
+            && self.delay_secs <= 0.001
+            && self.duck_role == DuckRole::Normal
+            && (self.duck_depth - 0.25).abs() < 0.001
+            && self.hotkey.is_none()
     }
 }
 
@@ -377,6 +446,11 @@ mod tests {
                     gain: 2.0,
                     looping: true,
                     fade_in: 0.4,
+                    fade_out: 0.75,
+                    delay_secs: 1.5,
+                    duck_role: DuckRole::DuckOthers,
+                    duck_depth: 0.4,
+                    hotkey: Some(" F1 ".into()),
                 },
             )
             .unwrap();
@@ -389,6 +463,11 @@ mod tests {
         assert!((s.gain - 1.5).abs() < 0.001);
         assert!(s.looping);
         assert!((s.fade_in - 0.4).abs() < 0.001);
+        assert!((s.fade_out - 0.75).abs() < 0.001);
+        assert!((s.delay_secs - 1.5).abs() < 0.001);
+        assert_eq!(s.duck_role, DuckRole::DuckOthers);
+        assert!((s.duck_depth - 0.4).abs() < 0.001);
+        assert_eq!(s.hotkey.as_deref(), Some("F1"));
 
         assert!(reloaded.remove_track("aaaaaaaaaaaa").unwrap());
         assert_eq!(reloaded.config().order, vec!["ffffffffffff"]);

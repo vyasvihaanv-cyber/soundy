@@ -7,13 +7,13 @@ mod ws;
 
 use std::fmt;
 use std::io::SeekFrom;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -23,10 +23,10 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use soundy_core::{
-    all_lan_addresses, build_target_rel, clean_name, lan_address, now_ms, random_hex, track_id,
-    AddressInfo, CoreError, ImportResponse, ImportSummary, InfoResponse, Library, LibraryResponse,
-    PairingResponse, Scene, SceneStore, Track, TrackConfig, TrackConfigStore, TrackDefaults,
-    TrackEditRequest, TrackEditResponse, MAX_IMPORT_BYTES,
+    all_lan_addresses_classified, build_target_rel, clean_name, lan_address, now_ms, random_hex,
+    track_id, AddressInfo, CoreError, ImportResponse, ImportSummary, InfoResponse, Library,
+    LibraryResponse, MixerPermission, PairingResponse, Scene, SceneStore, Track, TrackConfig,
+    TrackConfigStore, TrackDefaults, TrackEditRequest, TrackEditResponse, MAX_IMPORT_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -48,6 +48,10 @@ pub struct ServerConfig {
     /// Optional phone-app APK to offer on `/soundy-mixer.apk`. When `None`,
     /// the server looks at `SOUNDY_APK` and next to the executable.
     pub apk_path: Option<PathBuf>,
+    /// Optional numeric/alphanumeric pairing PIN required for phone/WebUI connections.
+    pub pairing_pin: Option<String>,
+    /// Permission level granted to connected phone/WebUI mixers.
+    pub permission: MixerPermission,
 }
 
 impl Default for ServerConfig {
@@ -59,6 +63,8 @@ impl Default for ServerConfig {
             discovery: true,
             version: env!("CARGO_PKG_VERSION").to_string(),
             apk_path: None,
+            pairing_pin: None,
+            permission: MixerPermission::Full,
         }
     }
 }
@@ -136,6 +142,21 @@ impl From<CoreError> for ServerError {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AccessPolicy {
+    pub(crate) pin: Option<String>,
+    pub(crate) permission: MixerPermission,
+}
+
+pub(crate) fn normalize_pin(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(24).collect())
+    }
+}
+
 /// Shared state of one running server.
 pub(crate) struct AppState {
     pub(crate) library_dir: PathBuf,
@@ -149,6 +170,7 @@ pub(crate) struct AppState {
     pub(crate) importing: AtomicBool,
     pub(crate) import_tmp: PathBuf,
     pub(crate) apk_path: Option<PathBuf>,
+    pub(crate) access: RwLock<AccessPolicy>,
     pub(crate) hub: Mutex<ws::Hub>,
     pub(crate) shutdown: watch::Sender<bool>,
 }
@@ -189,6 +211,10 @@ impl ServerHandle {
 
     pub fn scenes(&self) -> Vec<Scene> {
         self.state.scenes.lock().unwrap().list().to_vec()
+    }
+
+    pub fn set_access(&self, pin: Option<String>, permission: MixerPermission) {
+        update_access_policy(&self.state, pin, permission);
     }
 
     /// Rescans the library and broadcasts the new list.
@@ -299,6 +325,10 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         importing: AtomicBool::new(false),
         import_tmp,
         apk_path: resolve_apk(config.apk_path),
+        access: RwLock::new(AccessPolicy {
+            pin: normalize_pin(config.pairing_pin.as_deref()),
+            permission: config.permission,
+        }),
         hub: Mutex::new(ws::Hub::default()),
         shutdown: shutdown_tx,
     });
@@ -306,7 +336,11 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let app = build_router(state.clone());
 
     let mut shutdown_rx = state.shutdown.subscribe();
-    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let serve = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         while !*shutdown_rx.borrow() {
             if shutdown_rx.changed().await.is_err() {
                 break;
@@ -370,7 +404,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/tracks/{id}", delete(api_delete_track))
         .route("/audio/{id}", get(api_audio))
         .route("/pairing", get(api_pairing))
+        .route("/access", post(api_set_access))
         .route("/addresses", get(api_addresses))
+        .route("/export", get(api_export))
         .route("/reveal", post(api_reveal))
         .route(
             "/import",
@@ -445,6 +481,7 @@ async fn apk_download(State(state): State<Arc<AppState>>) -> Response {
 // ---- API handlers --------------------------------------------------------
 
 async fn api_info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
+    let access = state.access.read().unwrap().clone();
     Json(InfoResponse {
         library_dir: state.library_dir.to_string_lossy().to_string(),
         port: state.port,
@@ -452,6 +489,8 @@ async fn api_info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         version: state.version.clone(),
         discovery: state.discovery_port,
         apk: apk_info(&state),
+        pin_required: access.pin.is_some(),
+        permission: access.permission,
     })
 }
 
@@ -482,14 +521,15 @@ async fn api_put_scenes(State(state): State<Arc<AppState>>, Json(body): Json<Val
 }
 
 async fn api_addresses(State(state): State<Arc<AppState>>) -> Json<Vec<AddressInfo>> {
-    let addrs = all_lan_addresses()
+    let addrs = all_lan_addresses_classified()
         .into_iter()
-        .map(|(name, ip)| {
+        .map(|(name, ip, kind)| {
             let ip_s = ip.to_string();
             AddressInfo {
                 name,
                 url: format!("http://{ip_s}:{}", state.port),
                 ip: ip_s,
+                kind: kind.to_string(),
             }
         })
         .collect();
@@ -599,7 +639,15 @@ async fn api_edit_track(
         }
     }
 
-    if req.gain.is_some() || req.looping.is_some() || req.fade_in.is_some() {
+    if req.gain.is_some()
+        || req.looping.is_some()
+        || req.fade_in.is_some()
+        || req.fade_out.is_some()
+        || req.delay_secs.is_some()
+        || req.duck_role.is_some()
+        || req.duck_depth.is_some()
+        || req.hotkey.is_some()
+    {
         let mut cfg = state.track_config.lock().unwrap();
         let mut next = cfg
             .config()
@@ -615,6 +663,21 @@ async fn api_edit_track(
         }
         if let Some(fade_in) = req.fade_in {
             next.fade_in = fade_in;
+        }
+        if let Some(fade_out) = req.fade_out {
+            next.fade_out = fade_out;
+        }
+        if let Some(delay_secs) = req.delay_secs {
+            next.delay_secs = delay_secs;
+        }
+        if let Some(duck_role) = req.duck_role {
+            next.duck_role = duck_role;
+        }
+        if let Some(duck_depth) = req.duck_depth {
+            next.duck_depth = duck_depth;
+        }
+        if let Some(ref hotkey) = req.hotkey {
+            next.hotkey = soundy_core::clean_hotkey(hotkey);
         }
         if let Err(err) = cfg.set_settings(&active_id, next) {
             tracing::error!("saving track settings: {err}");
@@ -847,7 +910,11 @@ fn qr_svg_data_url(text: &str) -> Result<String, qrcode::types::QrError> {
 
 async fn api_pairing(State(state): State<Arc<AppState>>) -> Response {
     let base = format!("http://{}:{}", lan_address(), state.port);
-    let url = format!("{base}/mixer");
+    let access = state.access.read().unwrap().clone();
+    let url = match &access.pin {
+        Some(pin) => format!("{base}/mixer?pin={}", percent_encode(pin)),
+        None => format!("{base}/mixer"),
+    };
     let qr = qr_svg_data_url(&url).unwrap_or_default();
     let apk = apk_info(&state);
     let (app_url, app_qr) = match &apk {
@@ -871,6 +938,91 @@ async fn api_pairing(State(state): State<Arc<AppState>>) -> Response {
         mixers,
     })
     .into_response()
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessUpdateBody {
+    pin: Option<String>,
+    permission: Option<MixerPermission>,
+}
+
+fn update_access_policy(
+    state: &Arc<AppState>,
+    pin: Option<String>,
+    permission: MixerPermission,
+) {
+    let next_pin = normalize_pin(pin.as_deref());
+    let pin_changed = {
+        let mut policy = state.access.write().unwrap();
+        let changed = policy.pin != next_pin;
+        policy.pin = next_pin;
+        policy.permission = permission;
+        changed
+    };
+    if pin_changed {
+        ws::kick_mixers(state, 4001, "Pairing PIN updated");
+    } else {
+        ws::kick_mixers(state, 4000, "Mixer permissions updated");
+    }
+}
+
+async fn api_set_access(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AccessUpdateBody>,
+) -> Response {
+    if !addr.ip().is_loopback() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Access policy can only be changed locally from the desktop app",
+        );
+    }
+    let current_perm = state.access.read().unwrap().permission;
+    let next_perm = body.permission.unwrap_or(current_perm);
+    update_access_policy(&state, body.pin, next_perm);
+    let policy = state.access.read().unwrap().clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "pinRequired": policy.pin.is_some(),
+            "permission": policy.permission
+        })),
+    )
+        .into_response()
+}
+
+async fn api_export(State(state): State<Arc<AppState>>) -> Response {
+    let dir = state.library_dir.clone();
+    let result = tokio::task::spawn_blocking(move || soundy_core::export_show_pack_bytes(&dir)).await;
+    match result {
+        Ok(Ok((bytes, _count))) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .header(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"soundy-show-pack.zip\"",
+            )
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.message()),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not export show pack"),
+    }
 }
 
 async fn api_reveal(State(state): State<Arc<AppState>>) -> Response {
@@ -998,13 +1150,15 @@ async fn api_import(
     let import_name = query.name.clone();
     let import_upload = upload_path.clone();
     let import_result = tokio::task::spawn_blocking(move || {
-        soundy_core::import_zip(&import_upload, &library_dir, import_name.as_deref())
+        let meta = soundy_core::read_show_pack_metadata(&import_upload);
+        let res = soundy_core::import_zip(&import_upload, &library_dir, import_name.as_deref());
+        res.map(|ok| (ok, meta))
     })
     .await;
     let _ = tokio::fs::remove_file(&upload_path).await;
 
-    let result = match import_result {
-        Ok(Ok(result)) => result,
+    let (result, show_meta) = match import_result {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             let status = if matches!(err, CoreError::TooLarge) {
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -1049,6 +1203,49 @@ async fn api_import(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save scenes");
         }
     };
+
+    if let Some(meta) = show_meta {
+        if let Some(tracks_json) = &meta.tracks_json {
+            if let Ok(parsed_cfg) = serde_json::from_str::<TrackConfig>(tracks_json) {
+                let valid_ids: std::collections::HashSet<&str> =
+                    tracks.iter().map(|t| t.id.as_str()).collect();
+                let mut cfg = state.track_config.lock().unwrap();
+                for (tid, defaults) in parsed_cfg.settings {
+                    if valid_ids.contains(tid.as_str()) {
+                        let _ = cfg.set_settings(&tid, defaults);
+                    }
+                }
+            }
+        }
+        if let Some(scenes_json) = &meta.scenes_json {
+            if let Ok(parsed_scenes) = serde_json::from_str::<Vec<Scene>>(scenes_json) {
+                let mut scenes = state.scenes.lock().unwrap();
+                let mut next = scenes.list().to_vec();
+                let mut changed = false;
+                for imported_scene in parsed_scenes {
+                    if let Some(hotkey) = imported_scene.hotkey {
+                        if let Some(existing) = next
+                            .iter_mut()
+                            .find(|s| s.name.eq_ignore_ascii_case(&imported_scene.name))
+                        {
+                            if existing.hotkey.is_none() {
+                                existing.hotkey = Some(hotkey);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    if let Ok(vals) = serde_json::to_value(&next) {
+                        if let Some(arr) = vals.as_array() {
+                            let _ = scenes.replace_values(arr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let scene_list = state.scenes.lock().unwrap().list().to_vec();
     let summary: Vec<ImportSummary> = result
         .scenes

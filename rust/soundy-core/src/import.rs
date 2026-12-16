@@ -437,6 +437,90 @@ pub fn import_zip_and_scan(
     Ok((result, tracks))
 }
 
+/// Optional `.soundy/` show metadata bundled inside an exported Show Pack `.zip`.
+#[derive(Clone, Debug, Default)]
+pub struct ShowPackMetadata {
+    pub scenes_json: Option<String>,
+    pub tracks_json: Option<String>,
+}
+
+/// Reads `.soundy/scenes.json` and `.soundy/tracks.json` from a zip if present.
+pub fn read_show_pack_metadata(upload_path: &Path) -> Option<ShowPackMetadata> {
+    let file = File::open(upload_path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mut meta = ShowPackMetadata::default();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).ok()?;
+        let normalized = entry.name().replace('\\', "/");
+        if normalized.eq_ignore_ascii_case(".soundy/scenes.json")
+            || normalized.to_ascii_lowercase().ends_with("/.soundy/scenes.json")
+        {
+            if entry.size() <= 4 * 1024 * 1024 {
+                let mut text = String::new();
+                if io::Read::read_to_string(&mut entry, &mut text).is_ok() {
+                    meta.scenes_json = Some(text);
+                }
+            }
+        } else if normalized.eq_ignore_ascii_case(".soundy/tracks.json")
+            || normalized.to_ascii_lowercase().ends_with("/.soundy/tracks.json")
+        {
+            if entry.size() <= 4 * 1024 * 1024 {
+                let mut text = String::new();
+                if io::Read::read_to_string(&mut entry, &mut text).is_ok() {
+                    meta.tracks_json = Some(text);
+                }
+            }
+        }
+    }
+    if meta.scenes_json.is_some() || meta.tracks_json.is_some() {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+/// Packages all scanned audio files plus `.soundy/scenes.json` and
+/// `.soundy/tracks.json` into an in-memory Show Pack `.zip` archive.
+pub fn export_show_pack_bytes(library_dir: &Path) -> Result<(Vec<u8>, usize)> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let tracks = scan_library(library_dir)?;
+    let mut cursor = io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let audio_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let meta_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        for track in &tracks {
+            let disk_path = library_dir.join(track.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !disk_path.is_file() {
+                continue;
+            }
+            if let Ok(mut f) = File::open(&disk_path) {
+                writer.start_file(&track.rel, audio_opts)?;
+                io::copy(&mut f, &mut writer)?;
+            }
+        }
+
+        let soundy_dir = library_dir.join(".soundy");
+        for name in ["scenes.json", "tracks.json"] {
+            let path = soundy_dir.join(name);
+            if path.is_file() {
+                if let Ok(bytes) = fs::read(&path) {
+                    writer.start_file(format!(".soundy/{name}"), meta_opts)?;
+                    writer.write_all(&bytes)?;
+                }
+            }
+        }
+        writer.finish()?;
+    }
+    Ok((cursor.into_inner(), tracks.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +746,34 @@ mod tests {
         assert_eq!(result.scenes.len(), 1);
         assert_eq!(result.scenes[0].name, "Doors");
         assert_eq!(result.scenes[0].imported, 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_show_pack_includes_tracks_and_soundy_metadata() {
+        let base = temp_dir("export");
+        let lib = base.join("library");
+        fs::create_dir_all(lib.join("Act 1")).unwrap();
+        fs::write(lib.join("Act 1/Bell.wav"), wav()).unwrap();
+        fs::create_dir_all(lib.join(".soundy")).unwrap();
+        fs::write(
+            lib.join(".soundy/scenes.json"),
+            r#"[{"id":"s1","name":"Act 1","tracks":[],"hotkey":"1"}]"#,
+        )
+        .unwrap();
+        fs::write(
+            lib.join(".soundy/tracks.json"),
+            r#"{"version":1,"order":[],"settings":{}}"#,
+        )
+        .unwrap();
+
+        let (bytes, count) = export_show_pack_bytes(&lib).unwrap();
+        assert_eq!(count, 1);
+        let export_zip = base.join("export.zip");
+        fs::write(&export_zip, &bytes).unwrap();
+        let meta = read_show_pack_metadata(&export_zip).unwrap();
+        assert!(meta.scenes_json.unwrap().contains("\"hotkey\":\"1\""));
+        assert!(meta.tracks_json.is_some());
         let _ = fs::remove_dir_all(&base);
     }
 }

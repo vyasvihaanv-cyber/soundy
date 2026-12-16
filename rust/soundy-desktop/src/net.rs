@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use soundy_core::{
     parse_command, AddressInfo, DesktopState, ImportResponse, InfoResponse, LibraryResponse,
-    MixerCommand, PairingResponse, Scene, Track, TrackConfig, TrackEditRequest,
+    MixerCommand, MixerPermission, PairingResponse, Scene, Track, TrackConfig, TrackEditRequest,
     TrackEditResponse,
 };
 use soundyd::{start_server, ServerConfig, ServerHandle};
@@ -37,6 +37,8 @@ pub struct NetConfig {
     pub host: String,
     pub port: u16,
     pub discovery: bool,
+    pub pairing_pin: Option<String>,
+    pub permission: MixerPermission,
 }
 
 pub enum ImportSource {
@@ -52,6 +54,9 @@ pub enum NetCommand {
     EditTrack { id: String, req: TrackEditRequest },
     DeleteTrack(String),
     FetchPairing,
+    SetAccess { pin: Option<String>, permission: MixerPermission },
+    ExportShow(PathBuf),
+    SwitchLibrary(PathBuf),
     FetchAddresses,
     Reveal,
     RefreshLibrary,
@@ -71,6 +76,9 @@ pub enum NetEvent {
     TrackConfig(TrackConfig),
     TrackEdited(Result<TrackEditResponse, String>),
     TrackDeleted(Result<String, String>),
+    ExportDone(Result<PathBuf, String>),
+    AccessUpdated(Result<(), String>),
+    ShowSwitched(PathBuf),
     Clients { mixers: usize, desktops: usize },
     Command(MixerCommand),
     Pairing(Result<PairingResponse, String>),
@@ -131,6 +139,18 @@ impl NetHandle {
 
     pub fn fetch_pairing(&self) {
         self.send(NetCommand::FetchPairing);
+    }
+
+    pub fn set_access(&self, pin: Option<String>, permission: MixerPermission) {
+        self.send(NetCommand::SetAccess { pin, permission });
+    }
+
+    pub fn export_show(&self, path: PathBuf) {
+        self.send(NetCommand::ExportShow(path));
+    }
+
+    pub fn switch_library(&self, dir: PathBuf) {
+        self.send(NetCommand::SwitchLibrary(dir));
     }
 
     pub fn fetch_addresses(&self) {
@@ -209,7 +229,7 @@ enum WsMsg {
 }
 
 async fn run_net(
-    cfg: NetConfig,
+    mut cfg: NetConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<NetCommand>,
     ev_tx: Sender<NetEvent>,
 ) {
@@ -237,6 +257,8 @@ async fn run_net(
                 discovery: cfg.discovery,
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 apk_path: None,
+                pairing_pin: cfg.pairing_pin.clone(),
+                permission: cfg.permission,
             };
             match start_server(config).await {
                 Ok(handle) => {
@@ -267,11 +289,15 @@ async fn run_net(
 
     let ws_url = ws_url_for(&base);
     let (ws_msg_tx, mut ws_msg_rx) = mpsc::unbounded_channel::<WsMsg>();
-    let (state_tx, state_rx) = mpsc::unbounded_channel::<String>();
-    let ws_task = tokio::spawn(ws_loop(ws_url, state_rx, ws_msg_tx));
+    let (state_tx, mut state_rx_holder) = {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        (tx, Some(rx))
+    };
+    let mut ws_task = tokio::spawn(ws_loop(ws_url, state_rx_holder.take().unwrap(), ws_msg_tx.clone()));
+    let mut state_tx = state_tx;
 
     let mut session = Session {
-        client,
+        client: client.clone(),
         base,
         ev: ev_tx,
         tasks: JoinSet::new(),
@@ -284,6 +310,61 @@ async fn run_net(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(NetCommand::Shutdown) | None => break,
+                    Some(NetCommand::SwitchLibrary(new_dir)) => {
+                        if cfg.external.is_some() {
+                            let _ = session.ev.send(NetEvent::Toast(
+                                "Cannot switch library folder when attached to --server".to_string(),
+                            ));
+                            continue;
+                        }
+                        ws_task.abort();
+                        let _ = ws_task.await;
+                        if let Some(handle) = server.take() {
+                            handle.shutdown().await;
+                        }
+                        cfg.library_dir = new_dir.clone();
+                        let config = ServerConfig {
+                            library_dir: cfg.library_dir.clone(),
+                            host: cfg.host.clone(),
+                            port: cfg.port,
+                            discovery: cfg.discovery,
+                            version: env!("CARGO_PKG_VERSION").to_string(),
+                            apk_path: None,
+                            pairing_pin: cfg.pairing_pin.clone(),
+                            permission: cfg.permission,
+                        };
+                        match start_server(config).await {
+                            Ok(handle) => {
+                                session.base = format!("http://127.0.0.1:{}", handle.info().port);
+                                server = Some(handle);
+                            }
+                            Err(err) => {
+                                let _ = session.ev.send(NetEvent::Toast(format!(
+                                    "Could not open show folder: {err}"
+                                )));
+                            }
+                        }
+                        session.requested.clear();
+                        let (next_tx, next_rx) = mpsc::unbounded_channel::<String>();
+                        state_tx = next_tx;
+                        ws_task = tokio::spawn(ws_loop(
+                            ws_url_for(&session.base),
+                            next_rx,
+                            ws_msg_tx.clone(),
+                        ));
+                        let _ = session.ev.send(NetEvent::ShowSwitched(new_dir));
+                    }
+                    Some(NetCommand::SetAccess { pin, permission }) => {
+                        cfg.pairing_pin = pin.clone();
+                        cfg.permission = permission;
+                        if let Some(handle) = &server {
+                            handle.set_access(pin.clone(), permission);
+                            let _ = session.ev.send(NetEvent::AccessUpdated(Ok(())));
+                            session.spawn_info();
+                        } else {
+                            session.spawn_set_access(pin, permission);
+                        }
+                    }
                     Some(cmd) => {
                         if session.handle_command(cmd, &state_tx) {
                             break;
@@ -345,6 +426,8 @@ impl Session {
             NetCommand::EditTrack { id, req } => self.spawn_edit_track(id, req),
             NetCommand::DeleteTrack(id) => self.spawn_delete_track(id),
             NetCommand::FetchPairing => self.spawn_pairing(),
+            NetCommand::SetAccess { .. } | NetCommand::SwitchLibrary(_) => {}
+            NetCommand::ExportShow(path) => self.spawn_export_show(path),
             NetCommand::FetchAddresses => self.spawn_addresses(),
             NetCommand::Reveal => self.spawn_reveal(),
             NetCommand::RefreshLibrary => self.spawn_refresh_library(),
@@ -392,6 +475,53 @@ impl Session {
             if let Ok(addrs) = get_json::<Vec<AddressInfo>>(&client, &url).await {
                 let _ = ev.send(NetEvent::Addresses(addrs));
             }
+        });
+    }
+
+    fn spawn_set_access(&mut self, pin: Option<String>, permission: MixerPermission) {
+        let client = self.client.clone();
+        let url = format!("{}/api/access", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let result = async {
+                let resp = client
+                    .post(&url)
+                    .json(&json!({ "pin": pin, "permission": permission }))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(parse_error(&text, status.as_u16()));
+                }
+                Ok(())
+            }
+            .await;
+            let _ = ev.send(NetEvent::AccessUpdated(result));
+        });
+    }
+
+    fn spawn_export_show(&mut self, dest: PathBuf) {
+        let client = self.client.clone();
+        let url = format!("{}/api/export", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let result = async {
+                let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(parse_error(&text, status.as_u16()));
+                }
+                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+                tokio::fs::write(&dest, &bytes)
+                    .await
+                    .map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+                Ok(dest)
+            }
+            .await;
+            let _ = ev.send(NetEvent::ExportDone(result));
         });
     }
 

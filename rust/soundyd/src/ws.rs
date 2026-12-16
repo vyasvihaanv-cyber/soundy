@@ -11,14 +11,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use soundy_core::ClientsMessage;
+use soundy_core::{parse_command, ClientsMessage, MixerCommand, MixerPermission};
 use tokio::sync::mpsc;
 
 use crate::AppState;
@@ -63,6 +63,7 @@ impl Hub {
 #[derive(Deserialize)]
 pub struct WsQuery {
     pub role: Option<String>,
+    pub pin: Option<String>,
 }
 
 pub async fn ws_handler(
@@ -75,11 +76,32 @@ pub async fn ws_handler(
     } else {
         Role::Desktop
     };
+    let provided_pin = query.pin.clone();
     ws.max_message_size(1024 * 1024)
-        .on_upgrade(move |socket| handle_socket(socket, role, state))
+        .on_upgrade(move |socket| handle_socket(socket, role, provided_pin, state))
 }
 
-async fn handle_socket(socket: WebSocket, role: Role, state: Arc<AppState>) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    role: Role,
+    provided_pin: Option<String>,
+    state: Arc<AppState>,
+) {
+    if role == Role::Mixer {
+        let expected_pin = state.access.read().unwrap().pin.clone();
+        if let Some(expected) = expected_pin {
+            if provided_pin.as_deref().map(str::trim) != Some(expected.as_str()) {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4001,
+                        reason: "Invalid or missing PIN".into(),
+                    })))
+                    .await;
+                let _ = socket.close().await;
+                return;
+            }
+        }
+    }
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let id = register(&state, role, tx.clone());
@@ -208,13 +230,19 @@ fn process_text(state: &Arc<AppState>, id: u64, role: Role, text: &str) {
         }
         Role::Mixer => {
             if kind == "command" {
-                if let Some(payload) = message.get("payload") {
-                    if truthy(payload) {
-                        let out = json!({ "type": "command", "payload": payload }).to_string();
-                        let hub = state.hub.lock().unwrap();
-                        hub.broadcast_text(Some(Role::Desktop), &out);
-                    }
+                let Some(payload) = message.get("payload") else {
+                    return;
+                };
+                if !truthy(payload) {
+                    return;
                 }
+                let permission = state.access.read().unwrap().permission;
+                if !command_allowed(permission, payload) {
+                    return;
+                }
+                let out = json!({ "type": "command", "payload": payload }).to_string();
+                let hub = state.hub.lock().unwrap();
+                hub.broadcast_text(Some(Role::Desktop), &out);
             } else if kind == "ping" {
                 let mut pong = json!({ "type": "pong" });
                 if let Some(t) = message.get("t") {
@@ -307,4 +335,44 @@ pub(crate) fn spawn_heartbeat(state: Arc<AppState>) -> tokio::task::JoinHandle<(
             }
         }
     })
+}
+
+fn command_allowed(permission: MixerPermission, payload: &Value) -> bool {
+    match permission {
+        MixerPermission::Full => true,
+        MixerPermission::ReadOnly => false,
+        MixerPermission::MixerOnly => match parse_command(payload) {
+            Some(
+                MixerCommand::Gain { .. }
+                | MixerCommand::Mute { .. }
+                | MixerCommand::Loop { .. }
+                | MixerCommand::Seek { .. }
+                | MixerCommand::Stop { .. }
+                | MixerCommand::Master { .. }
+                | MixerCommand::MasterMute { .. }
+                | MixerCommand::StopAll,
+            ) => true,
+            _ => false,
+        },
+    }
+}
+
+pub(crate) fn kick_mixers(state: &Arc<AppState>, code: u16, reason: &str) {
+    let ids: Vec<u64> = {
+        let hub = state.hub.lock().unwrap();
+        let mut ids = Vec::new();
+        for (id, client) in &hub.clients {
+            if client.role == Role::Mixer {
+                let _ = client.tx.send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })));
+                ids.push(*id);
+            }
+        }
+        ids
+    };
+    for id in ids {
+        remove_client(state, id);
+    }
 }

@@ -1,11 +1,16 @@
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke,
-    StrokeKind, Vec2,
+    self, Align, Button, Color32, CornerRadius, Frame, Grid, Label, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
-use soundy_core::{theme, DesktopState, MixerCommand, TrackState};
+use soundy_core::midi_proto::MidiStatusSummary;
+use soundy_core::{
+    theme, DesktopState, InfoResponse, MixerCommand, MixerPermission, Scene, Track, TrackConfig,
+    TrackState,
+};
 
 use crate::net::{fmt_time, spawn_net, ConnStatus, NetEvent, NetHandle, USB_TUNNEL_URL};
 
@@ -28,26 +33,46 @@ const TEXT: Color32 = c32(theme::TEXT);
 const DIM: Color32 = c32(theme::DIM);
 const DIM2: Color32 = c32(theme::DIM2);
 const AMBER: Color32 = c32(theme::AMBER);
+const AMBER_HOVER: Color32 = c32(theme::AMBER_HOVER);
 const AMBER_DARK: Color32 = c32(theme::AMBER_DARK);
+const AMBER_SUB: Color32 = c32(theme::AMBER_SUB);
 const AMBER_CHIP_BG: Color32 = c32(theme::AMBER_CHIP_BG);
 const AMBER_CHIP_BORDER: Color32 = c32(theme::AMBER_CHIP_BORDER);
+const AMBER_PLAYING_BG: Color32 = c32(theme::AMBER_PLAYING_BG);
 const RED: Color32 = c32(theme::RED);
 const RED_SOFT: Color32 = c32(theme::RED_SOFT);
 const RED_BG_DEEP: Color32 = c32(theme::RED_BG_DEEP);
 const RED_BORDER_STRONG: Color32 = c32(theme::RED_BORDER_STRONG);
 const GREEN: Color32 = c32(theme::GREEN);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhoneTab {
+    Mixer,
+    Pads,
+}
+
 pub struct MixerApp {
     net: NetHandle,
     events: std::sync::mpsc::Receiver<NetEvent>,
     server_input: String,
     status: ConnStatus,
+    info: Option<InfoResponse>,
     state: Option<DesktopState>,
+    library: Vec<Track>,
+    track_index: HashMap<String, Track>,
+    scenes: Vec<Scene>,
+    track_config: TrackConfig,
     mixers: usize,
     desktops: usize,
     last_seen: Option<Instant>,
     toast: Option<(String, Instant)>,
     conn_expanded: bool,
+    tab: PhoneTab,
+    pad_search: String,
+    last_synced_lib_count: usize,
+    pin_required: bool,
+    pin_input: String,
+    midi_status: MidiStatusSummary,
 }
 
 impl MixerApp {
@@ -60,12 +85,23 @@ impl MixerApp {
             events,
             server_input: String::new(),
             status: ConnStatus::Looking,
+            info: None,
             state: None,
+            library: Vec::new(),
+            track_index: HashMap::new(),
+            scenes: Vec::new(),
+            track_config: TrackConfig::default(),
             mixers: 0,
             desktops: 0,
             last_seen: None,
             toast: None,
             conn_expanded: true,
+            tab: PhoneTab::Mixer,
+            pad_search: String::new(),
+            last_synced_lib_count: 0,
+            pin_required: false,
+            pin_input: String::new(),
+            midi_status: crate::midi::probe_midi_status(),
         }
     }
 
@@ -77,10 +113,42 @@ impl MixerApp {
                         self.server_input = url.clone();
                         self.toast = None;
                         self.conn_expanded = false;
+                        self.pin_required = false;
                     }
                     self.status = status;
                 }
+                NetEvent::PinRequired(needed) => {
+                    self.pin_required = needed;
+                    if needed {
+                        self.conn_expanded = true;
+                        self.toast = Some(("Enter the Pairing PIN shown on Soundy Desktop".into(), Instant::now()));
+                    }
+                }
+                NetEvent::Info(info) => {
+                    self.info = Some(info);
+                }
+                NetEvent::Library(lib) => {
+                    let mut idx = HashMap::with_capacity(lib.tracks.len());
+                    for t in &lib.tracks {
+                        idx.insert(t.id.clone(), t.clone());
+                    }
+                    self.last_synced_lib_count = lib.tracks.len();
+                    self.library = lib.tracks;
+                    self.track_index = idx;
+                    self.scenes = lib.scenes;
+                }
+                NetEvent::TrackConfig(cfg) => {
+                    self.track_config = cfg;
+                }
                 NetEvent::State(state) => {
+                    if let Some(st) = &state {
+                        if st.library_count != self.last_synced_lib_count
+                            || st.scene.total != self.scenes.len()
+                        {
+                            self.last_synced_lib_count = st.library_count;
+                            self.net.refresh_library();
+                        }
+                    }
                     self.state = state;
                     self.last_seen = Some(Instant::now());
                 }
@@ -92,6 +160,9 @@ impl MixerApp {
                     self.server_input = url.clone();
                     self.net.connect(url);
                 }
+                NetEvent::MidiStatus(summary) => {
+                    self.midi_status = summary;
+                }
                 NetEvent::Toast(msg) => {
                     self.toast = Some((msg, Instant::now()));
                 }
@@ -99,22 +170,50 @@ impl MixerApp {
         }
     }
 
+    fn permission(&self) -> MixerPermission {
+        self.info
+            .as_ref()
+            .map(|i| i.permission)
+            .unwrap_or(MixerPermission::Full)
+    }
+
+    fn can_mix(&self) -> bool {
+        self.permission() != MixerPermission::ReadOnly
+    }
+
+    fn can_trigger(&self) -> bool {
+        self.permission() == MixerPermission::Full
+    }
+
     fn send(&self, cmd: MixerCommand) {
         self.net.send(cmd);
     }
 
-    fn stop_all(&mut self) {
-        let Some(state) = &mut self.state else {
-            return;
-        };
-        let iids: Vec<u64> = state.tracks.iter().map(|t| t.iid).collect();
-        state.tracks.clear();
-        for iid in iids {
-            self.net.send(MixerCommand::Stop { iid });
+    fn ordered_library(&self) -> Vec<Track> {
+        if self.track_config.order.is_empty() {
+            return self.library.clone();
         }
+        let mut out = Vec::with_capacity(self.library.len());
+        let mut seen = HashSet::new();
+        for id in &self.track_config.order {
+            if let Some(t) = self.track_index.get(id) {
+                if seen.insert(id.clone()) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        for t in &self.library {
+            if seen.insert(t.id.clone()) {
+                out.push(t.clone());
+            }
+        }
+        out
     }
 
     fn interpolated_pos(&self, track: &TrackState) -> f32 {
+        if track.pending_delay > 0.0 {
+            return 0.0;
+        }
         let elapsed = self
             .last_seen
             .map(|at| at.elapsed().as_secs_f32())
@@ -136,6 +235,7 @@ impl MixerApp {
             ConnStatus::Connected(_) => (GREEN, "LIVE"),
             ConnStatus::Connecting(_) => (AMBER, "CONNECTING"),
             ConnStatus::Looking => (AMBER, "SCANNING"),
+            ConnStatus::PinRequired => (AMBER, "PIN NEEDED"),
             ConnStatus::Disconnected => (DIM, "OFFLINE"),
             ConnStatus::Error(_) => (RED, "RETRYING"),
         };
@@ -220,7 +320,7 @@ impl MixerApp {
 
                 ui.add_space(8.0);
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.server_input)
+                    TextEdit::singleline(&mut self.server_input)
                         .hint_text("192.168.1.10:4400")
                         .desired_width(f32::INFINITY),
                 );
@@ -232,11 +332,11 @@ impl MixerApp {
                     if ui.add(primary_button("Connect")).clicked() {
                         enter_connect = true;
                     }
-                    if ui.add(secondary_button("Find on Wi-Fi")).clicked() {
+                    if ui.add(secondary_button("Find (Wi-Fi / USB)")).clicked() {
                         self.net.discover();
                         self.status = ConnStatus::Looking;
                     }
-                    if ui.add(secondary_button("USB")).clicked() {
+                    if ui.add(secondary_button("ADB USB")).clicked() {
                         self.server_input = USB_TUNNEL_URL.to_string();
                         self.net.connect_usb();
                     }
@@ -275,6 +375,10 @@ impl MixerApp {
                         "Checking USB tunnel and broadcasting Wi-Fi probe (UDP 4401-4410)..."
                             .to_string()
                     }
+                    ConnStatus::PinRequired => {
+                        "Pairing PIN required by desktop. Enter the PIN below to unlock."
+                            .to_string()
+                    }
                     ConnStatus::Disconnected => {
                         "Not connected. Tap Find on Wi-Fi, USB (with cable), or enter the Pair phone address."
                             .to_string()
@@ -287,73 +391,223 @@ impl MixerApp {
                     DIM
                 };
                 ui.add(Label::new(RichText::new(detail).size(11.5).color(detail_color)).wrap());
-
-                if let ConnStatus::Error(_) = self.status {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add(small_button("Try again")).clicked() {
-                            let url = self.server_input.trim().to_string();
-                            if !url.is_empty() {
-                                self.net.connect(url);
-                            } else {
-                                self.net.discover();
-                                self.status = ConnStatus::Looking;
-                            }
-                        }
-                        if ui.add(small_button("Find on Wi-Fi")).clicked() {
-                            self.net.discover();
-                            self.status = ConnStatus::Looking;
-                        }
-                        if ui.add(small_button("Connect via USB")).clicked() {
-                            self.server_input = USB_TUNNEL_URL.to_string();
-                            self.net.connect_usb();
+                if let Some(note) = &self.midi_status.note {
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("USB tip: {note}"))
+                                .size(10.5)
+                                .color(DIM2),
+                        )
+                        .wrap(),
+                    );
+                }
+                if self.pin_required || self.info.as_ref().map(|i| i.pin_required).unwrap_or(false) {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let pin_resp = ui.add(
+                            TextEdit::singleline(&mut self.pin_input)
+                                .password(true)
+                                .hint_text("Pairing PIN")
+                                .desired_width((ui.available_width() - 96.0).max(110.0)),
+                        );
+                        let submit_pin = ui.add(primary_button("Unlock")).clicked()
+                            || (pin_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if submit_pin {
+                            self.net.set_pin(self.pin_input.clone());
                         }
                     });
                 }
             });
     }
 
-    fn master_panel(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
+    fn cue_transport_bar(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
+        let next_name = state
+            .next_scene
+            .as_ref()
+            .map(|n| n.label.clone())
+            .unwrap_or_else(|| if state.scene.total > 0 { "END".to_string() } else { "-".to_string() });
+        let can_trig = self.can_trigger();
+
         Frame::new()
             .fill(PANEL)
             .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let next_btn = Button::new(
+                            RichText::new(format!("NEXT: {}", shorten(&next_name, 14)))
+                                .size(12.0)
+                                .strong()
+                                .color(AMBER_DARK),
+                        )
+                        .fill(AMBER)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(0.0, 36.0));
+                        if ui.add_enabled(can_trig, next_btn).clicked() {
+                            self.send(MixerCommand::NextScene);
+                        }
+                        if ui
+                            .add_enabled(can_trig, secondary_button("Prev"))
+                            .clicked()
+                        {
+                            self.send(MixerCommand::PrevScene);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.add(Label::new(
+                                    RichText::new("ACTIVE SCENE").size(9.5).strong().color(DIM2),
+                                ));
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&state.scene.label)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(TEXT),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                });
+            });
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui, live_count: usize) {
+        let gap = 8.0;
+        let tab_w = ((ui.available_width() - gap) * 0.5).max(100.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let mixer_active = self.tab == PhoneTab::Mixer;
+            let mixer_btn = Button::new(
+                RichText::new(format!("Mixer ({live_count})"))
+                    .size(13.0)
+                    .strong()
+                    .color(if mixer_active { AMBER_DARK } else { TEXT }),
+            )
+            .fill(if mixer_active { AMBER } else { BTN_BG })
+            .stroke(Stroke::new(1.0, if mixer_active { AMBER } else { LINE2 }))
+            .min_size(Vec2::new(tab_w, 38.0));
+            if ui.add(mixer_btn).clicked() {
+                self.tab = PhoneTab::Mixer;
+            }
+
+            let pads_active = self.tab == PhoneTab::Pads;
+            let pads_btn = Button::new(
+                RichText::new(format!("Pads & Scenes ({})", self.library.len()))
+                    .size(13.0)
+                    .strong()
+                    .color(if pads_active { AMBER_DARK } else { TEXT }),
+            )
+            .fill(if pads_active { AMBER } else { BTN_BG })
+            .stroke(Stroke::new(1.0, if pads_active { AMBER } else { LINE2 }))
+            .min_size(Vec2::new(tab_w, 38.0));
+            if ui.add(pads_btn).clicked() {
+                self.tab = PhoneTab::Pads;
+                self.net.refresh_library();
+            }
+        });
+    }
+
+    fn master_panel(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
+        let can_mix = self.can_mix();
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(
+                1.0,
+                if state.master_muted { AMBER_CHIP_BORDER } else { LINE },
+            ))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let mut master = state.master.clamp(0.0, 1.0);
-                split_header_row(
-                    ui,
-                    RichText::new("MASTER VOLUME").size(11.5).strong().color(DIM),
-                    |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let m_btn = if state.master_muted {
+                            Button::new(RichText::new("UNMUTE").size(11.0).strong().color(AMBER_DARK))
+                                .fill(AMBER)
+                                .stroke(Stroke::NONE)
+                        } else {
+                            Button::new(RichText::new("MUTE").size(11.0).strong().color(TEXT))
+                                .fill(BTN_BG)
+                                .stroke(Stroke::new(1.0, LINE2))
+                        }
+                        .min_size(Vec2::new(70.0, 30.0));
+                        if ui.add_enabled(can_mix, m_btn).clicked() {
+                            let next = !state.master_muted;
+                            self.send(MixerCommand::MasterMute { value: next });
+                            if let Some(s) = &mut self.state {
+                                s.master_muted = next;
+                            }
+                        }
+                        if state.master_clipping {
+                            Frame::new()
+                                .fill(RED_BG_DEEP)
+                                .stroke(Stroke::new(1.0, RED))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("CLIP").size(10.0).strong().color(RED_SOFT));
+                                });
+                        }
                         ui.label(
-                            RichText::new(format!("{}%", (master * 100.0).round() as i32))
-                                .size(16.0)
-                                .strong()
-                                .color(AMBER),
+                            RichText::new(if state.master_muted {
+                                format!("MUTED ({}%)", (master * 100.0).round() as i32)
+                            } else {
+                                format!("{}%", (master * 100.0).round() as i32)
+                            })
+                            .size(15.5)
+                            .strong()
+                            .color(AMBER),
                         );
-                    },
-                );
-                ui.add_space(8.0);
-                let resp = big_fader(
-                    ui,
-                    &mut master,
-                    0.0..=1.0,
-                    None,
-                    AMBER,
-                    54.0,
-                );
-                if resp.changed() {
-                    self.send(MixerCommand::Master { value: master });
-                    if let Some(s) = &mut self.state {
-                        s.master = master;
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("MASTER VOLUME")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(DIM),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                let accent = if state.master_muted {
+                    AMBER_CHIP_BORDER
+                } else {
+                    AMBER
+                };
+                ui.add_enabled_ui(can_mix, |ui| {
+                    let resp = big_fader(ui, &mut master, 0.0..=1.0, None, accent, 54.0);
+                    if resp.changed() {
+                        self.send(MixerCommand::Master { value: master });
+                        if let Some(s) = &mut self.state {
+                            s.master = master;
+                        }
                     }
-                }
+                });
+                ui.add_space(4.0);
+                vu_meter_bar(
+                    ui,
+                    ui.available_width(),
+                    6.0,
+                    state.master_peak,
+                    state.master_clipping,
+                );
             });
     }
 
     fn track_card(&mut self, ui: &mut egui::Ui, track: &TrackState) {
         let pos = self.interpolated_pos(track);
+        let can_mix = self.can_mix();
         Frame::new()
             .fill(PANEL2)
             .stroke(Stroke::new(
@@ -365,7 +619,6 @@ impl MixerApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Header row: right-side badge laid out first so title truncates without colliding.
                 let scene_label = track.scene.clone().unwrap_or_else(|| "Library".to_string());
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -386,20 +639,68 @@ impl MixerApp {
                 });
 
                 ui.add_space(6.0);
-                let ratio = if track.duration > 0.0 {
-                    (pos / track.duration).clamp(0.0, 1.0)
+                if track.pending_delay > 0.0 {
+                    ui.label(
+                        RichText::new(format!("Starts in {:.1}s...", track.pending_delay))
+                            .size(12.0)
+                            .strong()
+                            .color(AMBER),
+                    );
                 } else {
-                    0.0
-                };
-                let (bar, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 6.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(bar, CornerRadius::same(3), INPUT_BG);
-                if ratio > 0.0 {
-                    let mut fill = bar;
-                    fill.set_width((bar.width() * ratio).max(3.0));
-                    ui.painter().rect_filled(fill, CornerRadius::same(3), AMBER);
+                    let ratio = if track.duration > 0.0 {
+                        (pos / track.duration).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let sense = if can_mix && track.duration > 0.0 {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::hover()
+                    };
+                    let (bar_hit, bar_resp) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), sense);
+                    if can_mix
+                        && track.duration > 0.0
+                        && (bar_resp.clicked() || bar_resp.dragged())
+                    {
+                        if let Some(p) = bar_resp.interact_pointer_pos() {
+                            let norm = ((p.x - bar_hit.left()) / bar_hit.width().max(1.0))
+                                .clamp(0.0, 1.0);
+                            let target_pos = norm * track.duration;
+                            self.send(MixerCommand::Seek {
+                                iid: track.iid,
+                                pos: target_pos,
+                            });
+                            if let Some(state) = &mut self.state {
+                                if let Some(t) =
+                                    state.tracks.iter_mut().find(|t| t.iid == track.iid)
+                                {
+                                    t.pos = target_pos;
+                                }
+                            }
+                        }
+                    }
+                    let bar = egui::Rect::from_center_size(
+                        bar_hit.center(),
+                        Vec2::new(bar_hit.width(), 8.0),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(bar, CornerRadius::same(4), INPUT_BG);
+                    if ratio > 0.0 {
+                        let mut fill = bar;
+                        fill.set_width((bar.width() * ratio).max(4.0));
+                        painter.rect_filled(fill, CornerRadius::same(4), AMBER);
+                    }
+                    if track.duration > 0.0 {
+                        let kx = bar.left() + bar.width() * ratio;
+                        painter.circle_filled(
+                            egui::pos2(kx.clamp(bar.left() + 6.0, bar.right() - 6.0), bar.center().y),
+                            6.5,
+                            if bar_resp.dragged() { AMBER_HOVER } else { TEXT },
+                        );
+                    }
+                    ui.add_space(3.0);
+                    vu_meter_bar(ui, ui.available_width(), 5.0, track.peak, track.peak >= 0.99);
                 }
 
                 ui.add_space(4.0);
@@ -439,42 +740,44 @@ impl MixerApp {
                 );
                 ui.add_space(6.0);
                 let slider_fill = if track.muted { AMBER_CHIP_BORDER } else { AMBER };
-                let slider = big_fader(
-                    ui,
-                    &mut gain,
-                    0.0..=theme::TRACK_GAIN_MAX,
-                    Some(1.0),
-                    slider_fill,
-                    52.0,
-                );
-                if slider.changed() {
-                    self.send(MixerCommand::Gain {
-                        iid: track.iid,
-                        value: gain,
-                    });
-                    if let Some(state) = &mut self.state {
-                        if let Some(t) = state.tracks.iter_mut().find(|t| t.iid == track.iid) {
-                            t.gain = gain;
+                ui.add_enabled_ui(can_mix, |ui| {
+                    let slider = big_fader(
+                        ui,
+                        &mut gain,
+                        0.0..=theme::TRACK_GAIN_MAX,
+                        Some(1.0),
+                        slider_fill,
+                        52.0,
+                    );
+                    if slider.changed() {
+                        self.send(MixerCommand::Gain {
+                            iid: track.iid,
+                            value: gain,
+                        });
+                        if let Some(state) = &mut self.state {
+                            if let Some(t) = state.tracks.iter_mut().find(|t| t.iid == track.iid) {
+                                t.gain = gain;
+                            }
                         }
                     }
-                }
+                });
 
                 ui.add_space(8.0);
                 let btn_gap = 8.0;
-                let btn_w = ((ui.available_width() - btn_gap) * 0.5).max(80.0);
+                let btn_w = ((ui.available_width() - btn_gap * 2.0) / 3.0).max(66.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = btn_gap;
                     let mute_btn = if track.muted {
-                        Button::new(RichText::new("UNMUTE").size(13.0).strong().color(AMBER_DARK))
+                        Button::new(RichText::new("UNMUTE").size(12.0).strong().color(AMBER_DARK))
                             .fill(AMBER)
                             .stroke(Stroke::NONE)
                     } else {
-                        Button::new(RichText::new("MUTE").size(13.0).strong().color(TEXT))
+                        Button::new(RichText::new("MUTE").size(12.0).strong().color(TEXT))
                             .fill(BTN_BG)
                             .stroke(Stroke::new(1.0, LINE2))
                     }
-                    .min_size(Vec2::new(btn_w, 42.0));
-
-                    if ui.add(mute_btn).clicked() {
+                    .min_size(Vec2::new(btn_w, 40.0));
+                    if ui.add_enabled(can_mix, mute_btn).clicked() {
                         self.send(MixerCommand::Mute {
                             iid: track.iid,
                             value: !track.muted,
@@ -486,12 +789,36 @@ impl MixerApp {
                         }
                     }
 
-                    let stop = Button::new(RichText::new("STOP").size(13.0).strong().color(RED_SOFT))
+                    let loop_btn = Button::new(
+                        RichText::new(if track.looping { "LOOP" } else { "1-SHOT" })
+                            .size(12.0)
+                            .strong()
+                            .color(if track.looping { AMBER } else { TEXT }),
+                    )
+                    .fill(if track.looping { AMBER_CHIP_BG } else { BTN_BG })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if track.looping { AMBER_CHIP_BORDER } else { LINE2 },
+                    ))
+                    .min_size(Vec2::new(btn_w, 40.0));
+                    if ui.add_enabled(can_mix, loop_btn).clicked() {
+                        let next_loop = !track.looping;
+                        self.send(MixerCommand::Loop {
+                            iid: track.iid,
+                            value: next_loop,
+                        });
+                        if let Some(state) = &mut self.state {
+                            if let Some(t) = state.tracks.iter_mut().find(|t| t.iid == track.iid) {
+                                t.looping = next_loop;
+                            }
+                        }
+                    }
+
+                    let stop = Button::new(RichText::new("STOP").size(12.0).strong().color(RED_SOFT))
                         .fill(RED_BG_DEEP)
                         .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
-                        .min_size(Vec2::new(btn_w, 42.0));
-
-                    if ui.add(stop).clicked() {
+                        .min_size(Vec2::new(btn_w, 40.0));
+                    if ui.add_enabled(can_mix, stop).clicked() {
                         self.send(MixerCommand::Stop { iid: track.iid });
                         if let Some(state) = &mut self.state {
                             state.tracks.retain(|t| t.iid != track.iid);
@@ -499,6 +826,205 @@ impl MixerApp {
                     }
                 });
             });
+    }
+
+    fn pads_tab(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
+        let can_trig = self.can_trigger();
+        let active_key = state.scene.key.clone();
+
+        // Scene pills bar.
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(small_button("Refresh")).clicked() {
+                            self.net.refresh_library();
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new("SCENES").size(10.5).strong().color(DIM));
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                ScrollArea::horizontal()
+                    .id_salt("phone_scenes_hscroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let all_active = active_key.is_none();
+                            let all_btn = Button::new(
+                                RichText::new("All sounds")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if all_active { AMBER_DARK } else { TEXT }),
+                            )
+                            .fill(if all_active { AMBER } else { BTN_BG })
+                            .stroke(Stroke::new(1.0, if all_active { AMBER } else { LINE2 }))
+                            .min_size(Vec2::new(0.0, 34.0));
+                            if ui.add_enabled(can_trig, all_btn).clicked() {
+                                self.send(MixerCommand::SelectScene { scene_id: None });
+                            }
+
+                            for scene in &self.scenes {
+                                let selected = active_key.as_deref() == Some(scene.id.as_str());
+                                let btn = Button::new(
+                                    RichText::new(&scene.name)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if selected { AMBER_DARK } else { TEXT }),
+                                )
+                                .fill(if selected { AMBER } else { BTN_BG })
+                                .stroke(Stroke::new(1.0, if selected { AMBER } else { LINE2 }))
+                                .min_size(Vec2::new(0.0, 34.0));
+                                if ui.add_enabled(can_trig, btn).clicked() {
+                                    self.send(MixerCommand::SelectScene {
+                                        scene_id: Some(scene.id.clone()),
+                                    });
+                                }
+                            }
+                        });
+                    });
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.pad_search.is_empty() && ui.add(small_button("Clear")).clicked() {
+                    self.pad_search.clear();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.pad_search)
+                            .hint_text("Filter sounds...")
+                            .desired_width((ui.available_width() - 4.0).max(80.0)),
+                    );
+                });
+            });
+        });
+        ui.add_space(8.0);
+
+        let scene_tracks: Vec<Track> = match &active_key {
+            Some(sid) => match self.scenes.iter().find(|s| &s.id == sid) {
+                Some(scene) => scene
+                    .tracks
+                    .iter()
+                    .filter_map(|id| self.track_index.get(id).cloned())
+                    .collect(),
+                None => self.ordered_library(),
+            },
+            None => self.ordered_library(),
+        };
+        let query = self.pad_search.trim().to_lowercase();
+        let filtered: Vec<Track> = scene_tracks
+            .into_iter()
+            .filter(|t| {
+                query.is_empty()
+                    || format!("{} {}", t.name, t.folder)
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            empty_box(
+                ui,
+                "No sounds shown",
+                "Try Refresh, pick All sounds, or clear your filter.",
+            );
+            return;
+        }
+
+        let playing_ids: HashSet<&str> = state
+            .tracks
+            .iter()
+            .map(|t| t.track_id.as_str())
+            .collect();
+        let gap = 8.0;
+        let avail = ui.available_width().max(160.0);
+        let cols = if avail >= 600.0 { 3 } else { 2 };
+        let pad_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+        let mut clicked_play: Option<(String, bool)> = None;
+
+        Grid::new("phone_pads_grid")
+            .num_columns(cols)
+            .spacing(Vec2::new(gap, gap))
+            .show(ui, |ui| {
+                for (i, track) in filtered.iter().enumerate() {
+                    let is_playing = playing_ids.contains(track.id.as_str());
+                    let fill = if is_playing { AMBER_PLAYING_BG } else { PANEL2 };
+                    let border = if is_playing { AMBER } else { LINE };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(pad_w, 72.0),
+                        if can_trig { Sense::click() } else { Sense::hover() },
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), fill);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(theme::RADIUS_ROW),
+                        Stroke::new(if is_playing { 1.5 } else { 1.0 }, border),
+                        StrokeKind::Inside,
+                    );
+                    let inner = rect.shrink(10.0);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner)
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    child.set_clip_rect(rect.shrink(4.0));
+                    child.add(
+                        Label::new(
+                            RichText::new(&track.name)
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT),
+                        )
+                        .truncate(),
+                    );
+                    child.add(
+                        Label::new(
+                            RichText::new(if track.folder.is_empty() {
+                                "Library"
+                            } else {
+                                track.folder.as_str()
+                            })
+                            .size(10.0)
+                            .color(DIM2),
+                        )
+                        .truncate(),
+                    );
+                    if is_playing {
+                        ui.painter().with_clip_rect(rect.shrink(4.0)).text(
+                            rect.left_bottom() + Vec2::new(10.0, -7.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            "PLAYING (tap to stop)",
+                            egui::FontId::proportional(9.5),
+                            AMBER,
+                        );
+                    }
+                    if resp.clicked() {
+                        clicked_play = Some((track.id.clone(), is_playing));
+                    }
+                    if (i + 1) % cols == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        if let Some((tid, is_playing)) = clicked_play {
+            if is_playing {
+                self.send(MixerCommand::StopTrack { track_id: tid });
+            } else {
+                self.send(MixerCommand::Play {
+                    track_id: tid,
+                    scene_id: active_key,
+                });
+            }
+        }
     }
 }
 
@@ -510,7 +1036,7 @@ impl eframe::App for MixerApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 18)))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
+                ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.top_bar(ui);
@@ -523,98 +1049,98 @@ impl eframe::App for MixerApp {
                             Some(state) => {
                                 self.master_panel(ui, &state);
                                 ui.add_space(10.0);
+                                self.cue_transport_bar(ui, &state);
+                                ui.add_space(10.0);
+                                self.tab_bar(ui, state.tracks.len());
+                                ui.add_space(10.0);
 
-                                Frame::new()
-                                    .fill(PANEL)
-                                    .stroke(Stroke::new(1.0, LINE))
-                                    .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-                                    .inner_margin(Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        let has_tracks = !state.tracks.is_empty();
-                                        let track_count = state.tracks.len();
-                                        let mut stop_all_clicked = false;
-                                        ui.horizontal(|ui| {
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if has_tracks {
-                                                        let stop_all = Button::new(
-                                                            RichText::new("STOP ALL")
-                                                                .size(10.5)
-                                                                .strong()
-                                                                .color(RED_SOFT),
-                                                        )
-                                                        .fill(RED_BG_DEEP)
-                                                        .stroke(Stroke::new(
-                                                            1.0,
-                                                            RED_BORDER_STRONG,
-                                                        ))
-                                                        .min_size(Vec2::new(0.0, 28.0));
-                                                        if ui.add(stop_all).clicked() {
-                                                            stop_all_clicked = true;
-                                                        }
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(format!("{track_count} live"))
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(AMBER),
-                                                    );
+                                match self.tab {
+                                    PhoneTab::Mixer => {
+                                        Frame::new()
+                                            .fill(PANEL)
+                                            .stroke(Stroke::new(1.0, LINE))
+                                            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                                            .inner_margin(Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                let has_tracks = !state.tracks.is_empty();
+                                                let track_count = state.tracks.len();
+                                                let mut stop_all_clicked = false;
+                                                let can_mix = self.can_mix();
+                                                ui.horizontal(|ui| {
                                                     ui.with_layout(
-                                                        Layout::left_to_right(Align::Center),
+                                                        Layout::right_to_left(Align::Center),
                                                         |ui| {
-                                                            ui.add(
-                                                                Label::new(
-                                                                    RichText::new("NOW PLAYING")
-                                                                        .size(11.0)
+                                                            if has_tracks {
+                                                                let stop_all = Button::new(
+                                                                    RichText::new("STOP ALL")
+                                                                        .size(10.5)
                                                                         .strong()
-                                                                        .color(DIM),
+                                                                        .color(RED_SOFT),
                                                                 )
-                                                                .truncate(),
+                                                                .fill(RED_BG_DEEP)
+                                                                .stroke(Stroke::new(
+                                                                    1.0,
+                                                                    RED_BORDER_STRONG,
+                                                                ))
+                                                                .min_size(Vec2::new(0.0, 28.0));
+                                                                if ui
+                                                                    .add_enabled(can_mix, stop_all)
+                                                                    .clicked()
+                                                                {
+                                                                    stop_all_clicked = true;
+                                                                }
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{track_count} live"
+                                                                ))
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(AMBER),
+                                                            );
+                                                            ui.with_layout(
+                                                                Layout::left_to_right(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        Label::new(
+                                                                            RichText::new(
+                                                                                "NOW PLAYING",
+                                                                            )
+                                                                            .size(11.0)
+                                                                            .strong()
+                                                                            .color(DIM),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                },
                                                             );
                                                         },
                                                     );
-                                                },
-                                            );
-                                        });
-                                        if stop_all_clicked {
-                                            self.stop_all();
-                                        }
-                                        ui.add_space(6.0);
-                                        let next_label = match &state.next_scene {
-                                            Some(next) => format!("NEXT: {}", next.label),
-                                            None if state.scene.total > 0 => {
-                                                "END OF SCENES".to_string()
-                                            }
-                                            None => "NO SCENES".to_string(),
-                                        };
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(format!(
-                                                    "Scene: {}  •  {}  •  {} sounds",
-                                                    state.scene.label,
-                                                    next_label,
-                                                    state.library_count
-                                                ))
-                                                .size(11.5)
-                                                .color(DIM),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                ui.add_space(10.0);
+                                                });
+                                                if stop_all_clicked {
+                                                    self.send(MixerCommand::StopAll);
+                                                }
+                                            });
+                                        ui.add_space(10.0);
 
-                                if state.tracks.is_empty() {
-                                    empty_box(
-                                        ui,
-                                        "Nothing playing.",
-                                        "Trigger a sound on the laptop and it will appear here with its own fader.",
-                                    );
-                                } else {
-                                    for track in &state.tracks {
-                                        self.track_card(ui, track);
-                                        ui.add_space(8.0);
+                                        if state.tracks.is_empty() {
+                                            empty_box(
+                                                ui,
+                                                "Nothing playing.",
+                                                "Switch to Pads & Scenes to trigger sounds directly from your phone, or play from the laptop.",
+                                            );
+                                        } else {
+                                            for track in &state.tracks {
+                                                self.track_card(ui, track);
+                                                ui.add_space(8.0);
+                                            }
+                                        }
+                                    }
+                                    PhoneTab::Pads => {
+                                        self.pads_tab(ui, &state);
                                     }
                                 }
                             }
@@ -622,7 +1148,7 @@ impl eframe::App for MixerApp {
                                 empty_box(
                                     ui,
                                     "Waiting for the desktop",
-                                    "Connect to the same Wi-Fi (or plug in a USB cable with USB Phone enabled on the laptop). Soundy finds it automatically, or tap USB / enter the Pair phone address.",
+                                    "Connect to the same Wi-Fi (or plug in a USB cable with USB enabled). Soundy finds it automatically, or enter the Pair phone address.",
                                 );
                             }
                         }
@@ -638,8 +1164,10 @@ impl eframe::App for MixerApp {
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.add(
-                                            Label::new(RichText::new(msg).size(11.5).color(RED_SOFT))
-                                                .wrap(),
+                                            Label::new(
+                                                RichText::new(msg).size(11.5).color(RED_SOFT),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                             }
@@ -654,16 +1182,34 @@ impl eframe::App for MixerApp {
             .map(|s| !s.tracks.is_empty())
             .unwrap_or(false)
         {
-            100
+            80
         } else {
-            500
+            400
         };
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 }
 
-/// Touch-friendly big fader widget with thick pill track, optional 100% unity marker,
-/// and clamped thumb so handle never overflows outside the widget edges.
+fn vu_meter_bar(ui: &mut egui::Ui, width: f32, height: f32, peak: f32, clipping: bool) {
+    let w = width.max(40.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(3), INPUT_BG);
+    let norm = (peak / 1.1).clamp(0.0, 1.0);
+    if norm > 0.01 {
+        let fill_w = (rect.width() * norm).max(3.0);
+        let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        let col = if clipping || peak >= 0.96 {
+            RED
+        } else if peak >= 0.72 {
+            AMBER
+        } else {
+            GREEN
+        };
+        painter.rect_filled(fill, CornerRadius::same(3), col);
+    }
+}
+
 fn big_fader(
     ui: &mut egui::Ui,
     value: &mut f32,
@@ -676,7 +1222,8 @@ fn big_fader(
     let max = *range.end();
     let span = (max - min).max(f32::EPSILON);
     let width = ui.available_width().max(120.0);
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click_and_drag());
+    let (rect, mut response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let thumb_w = 32.0f32;
     let thumb_h = (height - 10.0).clamp(26.0, 42.0);
     let track_h = 22.0f32;
@@ -696,10 +1243,8 @@ fn big_fader(
 
     let norm = ((*value - min) / span).clamp(0.0, 1.0);
     let thumb_cx = min_x + norm * usable_w;
-    let track_rect = egui::Rect::from_center_size(
-        rect.center(),
-        Vec2::new(rect.width(), track_h),
-    );
+    let track_rect =
+        egui::Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
     let painter = ui.painter().with_clip_rect(rect);
 
     painter.rect_filled(track_rect, CornerRadius::same(11), INPUT_BG);
@@ -744,7 +1289,10 @@ fn big_fader(
     painter.rect_stroke(
         thumb_rect,
         CornerRadius::same(9),
-        Stroke::new(if active { 1.8 } else { 1.2 }, if active { AMBER } else { LINE_HOVER }),
+        Stroke::new(
+            if active { 1.8 } else { 1.2 },
+            if active { AMBER } else { LINE_HOVER },
+        ),
         StrokeKind::Inside,
     );
     let grip_x = thumb_rect.center().x;
@@ -763,11 +1311,7 @@ fn big_fader(
     response
 }
 
-fn split_header_row(
-    ui: &mut egui::Ui,
-    left: RichText,
-    right: impl FnOnce(&mut egui::Ui),
-) {
+fn split_header_row(ui: &mut egui::Ui, left: RichText, right: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             right(ui);
@@ -795,7 +1339,7 @@ fn empty_box(ui: &mut egui::Ui, title: &str, body: &str) {
 }
 
 fn brand_logo(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), AMBER);
     let bars = [
@@ -820,9 +1364,11 @@ fn status_pill(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
-                ui.add(Label::new(RichText::new(text).size(11.0).strong().color(dot_color)));
+                ui.add(Label::new(
+                    RichText::new(text).size(11.0).strong().color(dot_color),
+                ));
             });
         });
 }
@@ -840,11 +1386,26 @@ fn amber_chip(ui: &mut egui::Ui, text: &str) {
         });
 }
 
+fn shorten(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push_str("...");
+    out
+}
+
 fn primary_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).size(12.5).strong().color(AMBER_DARK))
-        .fill(AMBER)
-        .stroke(Stroke::NONE)
-        .min_size(Vec2::new(0.0, 36.0))
+    Button::new(
+        RichText::new(text.to_string())
+            .size(12.5)
+            .strong()
+            .color(AMBER_DARK),
+    )
+    .fill(AMBER)
+    .stroke(Stroke::NONE)
+    .min_size(Vec2::new(0.0, 36.0))
 }
 
 fn secondary_button(text: &str) -> Button<'static> {

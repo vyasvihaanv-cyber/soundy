@@ -3293,8 +3293,10 @@ name = "soundy-desktop"
 version = "0.4.0"
 dependencies = [
  "clap",
+ "cpal",
  "eframe",
  "futures-util",
+ "png",
  "qrcode",
  "reqwest",
  "rfd",

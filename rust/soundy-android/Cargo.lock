@@ -2025,6 +2025,7 @@ dependencies = [
  "eframe",
  "futures-util",
  "log",
+ "serde",
  "serde_json",
  "soundy-core",
  "tokio",

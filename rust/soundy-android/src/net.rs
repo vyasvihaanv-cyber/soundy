@@ -7,10 +7,14 @@ pub const USB_TUNNEL_URL: &str = "http://127.0.0.1:4400";
 
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
-    DesktopState, DiscoveryReply, MixerCommand, DISCOVERY_APP, DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
+    DesktopState, DiscoveryReply, InfoResponse, LibraryResponse, MixerCommand, TrackConfig,
+    DISCOVERY_APP, DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -21,21 +25,29 @@ pub enum ConnStatus {
     Looking,
     Connecting(String),
     Connected(String),
+    PinRequired,
     Error(String),
 }
 
 pub enum NetCommand {
     Connect(String),
+    SetPin(String),
     Discover,
     Disconnect,
+    RefreshLibrary,
     Send(MixerCommand),
 }
 
 pub enum NetEvent {
     Status(ConnStatus),
+    Info(InfoResponse),
+    Library(LibraryResponse),
+    TrackConfig(TrackConfig),
     State(Option<DesktopState>),
     Clients { mixers: usize, desktops: usize },
     Discovered(String),
+    MidiStatus(MidiStatusSummary),
+    PinRequired(bool),
     Toast(String),
 }
 
@@ -48,6 +60,9 @@ impl NetHandle {
     pub fn connect(&self, url: String) {
         let _ = self.tx.send(NetCommand::Connect(url));
     }
+    pub fn set_pin(&self, pin: String) {
+        let _ = self.tx.send(NetCommand::SetPin(pin));
+    }
     pub fn connect_usb(&self) {
         let _ = self.tx.send(NetCommand::Connect(USB_TUNNEL_URL.to_string()));
     }
@@ -56,6 +71,9 @@ impl NetHandle {
     }
     pub fn disconnect(&self) {
         let _ = self.tx.send(NetCommand::Disconnect);
+    }
+    pub fn refresh_library(&self) {
+        let _ = self.tx.send(NetCommand::RefreshLibrary);
     }
     pub fn send(&self, cmd: MixerCommand) {
         let _ = self.tx.send(NetCommand::Send(cmd));
@@ -94,6 +112,8 @@ async fn run(
     ev: Sender<NetEvent>,
     ctx: egui::Context,
 ) {
+    let mut current_base: Option<String> = None;
+    let mut current_pin: String = String::new();
     let mut cmd_tx: Option<UnboundedSender<MixerCommand>> = None;
     let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
     let (inner_tx, mut inner_rx) = unbounded_channel::<NetEvent>();
@@ -104,39 +124,59 @@ async fn run(
                 let Some(cmd) = cmd else { break; };
                 match cmd {
                     NetCommand::Connect(url) => {
-                        let base = normalize_base(&url);
+                        let (base, extracted_pin) = extract_base_and_pin(&url);
+                        if let Some(pin) = extracted_pin {
+                            current_pin = pin;
+                        }
                         if base.is_empty() {
                             emit(&ev, &ctx, NetEvent::Status(ConnStatus::Error(
                                 "Enter a server address like 192.168.1.10:4400".into(),
                             )));
                             continue;
                         }
-                        restart_ws(&mut ws_task, &mut cmd_tx, base.clone(), inner_tx.clone());
+                        current_base = Some(base.clone());
+                        restart_ws(&mut ws_task, &mut cmd_tx, base.clone(), current_pin.clone(), inner_tx.clone());
+                        spawn_sync_rest(base.clone(), inner_tx.clone());
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Connecting(base)));
+                    }
+                    NetCommand::SetPin(pin) => {
+                        current_pin = pin.trim().to_string();
+                        if let Some(base) = current_base.clone() {
+                            restart_ws(&mut ws_task, &mut cmd_tx, base.clone(), current_pin.clone(), inner_tx.clone());
+                            spawn_sync_rest(base.clone(), inner_tx.clone());
+                            emit(&ev, &ctx, NetEvent::Status(ConnStatus::Connecting(base)));
+                        }
                     }
                     NetCommand::Discover => {
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Looking));
                         let inner = inner_tx.clone();
                         tokio::task::spawn_blocking(move || {
+                            let _ = inner.send(NetEvent::MidiStatus(crate::midi::probe_midi_status()));
                             match discover_once(Duration::from_millis(1800)) {
                                 Some(url) => {
                                     let _ = inner.send(NetEvent::Discovered(url));
                                 }
                                 None => {
                                     let _ = inner.send(NetEvent::Status(ConnStatus::Error(
-                                        "No Soundy server found on Wi-Fi or USB. Tap USB if connected by cable, or enter the laptop address.".into(),
+                                        "No Soundy server found on Wi-Fi or USB. Enable USB Tethering or tap USB, or enter the laptop address.".into(),
                                     )));
                                 }
                             }
                         });
                     }
                     NetCommand::Disconnect => {
+                        current_base = None;
                         cmd_tx = None;
                         if let Some(task) = ws_task.take() {
                             task.abort();
                         }
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Disconnected));
                         emit(&ev, &ctx, NetEvent::State(None));
+                    }
+                    NetCommand::RefreshLibrary => {
+                        if let Some(base) = current_base.clone() {
+                            spawn_sync_rest(base, inner_tx.clone());
+                        }
                     }
                     NetCommand::Send(command) => {
                         if let Some(tx) = &cmd_tx {
@@ -149,7 +189,9 @@ async fn run(
                 let Some(event) = event else { break; };
                 match event {
                     NetEvent::Discovered(url) => {
-                        restart_ws(&mut ws_task, &mut cmd_tx, url.clone(), inner_tx.clone());
+                        current_base = Some(url.clone());
+                        restart_ws(&mut ws_task, &mut cmd_tx, url.clone(), current_pin.clone(), inner_tx.clone());
+                        spawn_sync_rest(url.clone(), inner_tx.clone());
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Connecting(url)));
                     }
                     other => emit(&ev, &ctx, other),
@@ -163,10 +205,91 @@ async fn run(
     }
 }
 
+fn spawn_sync_rest(base: String, ev: UnboundedSender<NetEvent>) {
+    tokio::spawn(async move {
+        if let Ok(info) = http_get_json::<InfoResponse>(&base, "/api/info").await {
+            let _ = ev.send(NetEvent::Info(info));
+        }
+        if let Ok(lib) = http_get_json::<LibraryResponse>(&base, "/api/library").await {
+            let _ = ev.send(NetEvent::Library(lib));
+        }
+        if let Ok(cfg) = http_get_json::<TrackConfig>(&base, "/api/tracks/config").await {
+            let _ = ev.send(NetEvent::TrackConfig(cfg));
+        }
+    });
+}
+
+async fn http_get_json<T: DeserializeOwned>(base: &str, path: &str) -> Result<T, String> {
+    let host_port = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .unwrap_or(base)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().unwrap_or(4400);
+        (h.to_string(), port)
+    } else {
+        (host_port.to_string(), 4400)
+    };
+    if host.is_empty() {
+        return Err("empty host".into());
+    }
+    let addr = format!("{host}:{port}");
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(2000),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let limit = 8 * 1024 * 1024usize;
+    loop {
+        let n = tokio::time::timeout(Duration::from_millis(2500), stream.read(&mut buf))
+            .await
+            .map_err(|_| "read timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > limit {
+            return Err("response too large".into());
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("bad HTTP response".into());
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    serde_json::from_slice::<T>(&raw[split + 4..]).map_err(|e| e.to_string())
+}
+
 fn restart_ws(
     ws_task: &mut Option<tokio::task::JoinHandle<()>>,
     cmd_tx: &mut Option<UnboundedSender<MixerCommand>>,
     base: String,
+    pin: String,
     ev: UnboundedSender<NetEvent>,
 ) {
     if let Some(task) = ws_task.take() {
@@ -174,15 +297,16 @@ fn restart_ws(
     }
     let (tx, rx) = unbounded_channel();
     *cmd_tx = Some(tx);
-    *ws_task = Some(tokio::spawn(ws_loop(base, rx, ev)));
+    *ws_task = Some(tokio::spawn(ws_loop(base, pin, rx, ev)));
 }
 
 async fn ws_loop(
     base: String,
+    pin: String,
     mut cmd_rx: UnboundedReceiver<MixerCommand>,
     ev: UnboundedSender<NetEvent>,
 ) {
-    let ws_url = ws_url_for(&base);
+    let ws_url = ws_url_for_pin(&base, &pin);
     let mut backoff = 800u64;
     loop {
         let _ = ev.send(NetEvent::Status(ConnStatus::Connecting(base.clone())));
@@ -190,7 +314,9 @@ async fn ws_loop(
             Ok((ws, _)) => {
                 backoff = 800;
                 let _ = ev.send(NetEvent::Status(ConnStatus::Connected(base.clone())));
+                spawn_sync_rest(base.clone(), ev.clone());
                 let (mut sink, mut stream) = ws.split();
+                let mut pin_rejected = false;
                 loop {
                     tokio::select! {
                         msg = cmd_rx.recv() => {
@@ -214,17 +340,31 @@ async fn ws_loop(
                                     }
                                 }
                                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                Some(Ok(Message::Close(frame))) => {
+                                    if let Some(cf) = frame {
+                                        let code: u16 = cf.code.into();
+                                        if code == 4001 || code == 4003 {
+                                            pin_rejected = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                None | Some(Err(_)) => break,
                                 Some(Ok(Message::Frame(_))) => {}
                             }
                         }
                     }
                 }
+                let _ = ev.send(NetEvent::State(None));
+                if pin_rejected {
+                    let _ = ev.send(NetEvent::PinRequired(true));
+                    let _ = ev.send(NetEvent::Status(ConnStatus::PinRequired));
+                    return;
+                }
                 log::warn!("Disconnected from {base}");
                 let _ = ev.send(NetEvent::Status(ConnStatus::Error(format!(
                     "Disconnected from {base}. Reconnecting..."
                 ))));
-                let _ = ev.send(NetEvent::State(None));
             }
             Err(err) => {
                 log::warn!("Can't reach {base}: {err}");
@@ -285,17 +425,116 @@ fn probe_http_soundy(addr: SocketAddr) -> bool {
     text.contains("200") && text.contains("libraryDir")
 }
 
+fn parse_proc_net_arp(contents: &str) -> Vec<Ipv4Addr> {
+    let mut tether_ips = Vec::new();
+    let mut other_ips = Vec::new();
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        if cols[3] == "00:00:00:00:00:00" {
+            continue;
+        }
+        let iface = cols[5].to_ascii_lowercase();
+        if iface.starts_with("rndis")
+            || iface.starts_with("usb")
+            || iface.starts_with("ncm")
+            || iface.starts_with("eth")
+        {
+            tether_ips.push(ip);
+        } else {
+            other_ips.push(ip);
+        }
+    }
+    tether_ips.extend(other_ips);
+    tether_ips
+}
+
+fn parse_proc_net_route_gateways(contents: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let Ok(raw) = u32::from_str_radix(cols[2], 16) else {
+            continue;
+        };
+        if raw == 0 {
+            continue;
+        }
+        // /proc/net/route stores gateway in host byte order (little-endian on ARM/x86).
+        let bytes = raw.to_le_bytes();
+        let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+        if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
 fn discover_once(timeout: Duration) -> Option<String> {
-    // Check ADB reverse USB tunnel first (127.0.0.1:4400 refuses immediately if absent).
+    // 1. Check ADB reverse USB tunnel first (127.0.0.1:4400 refuses immediately if absent).
     if probe_http_soundy(SocketAddr::from(([127, 0, 0, 1], 4400))) {
         return Some(USB_TUNNEL_URL.to_string());
     }
+
+    // 2. Check USB Tethering peers directly via /proc/net/arp and /proc/net/route.
+    let mut peer_candidates = Vec::new();
+    if let Ok(arp) = std::fs::read_to_string("/proc/net/arp") {
+        peer_candidates.extend(parse_proc_net_arp(&arp));
+    }
+    if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
+        for gw in parse_proc_net_route_gateways(&route) {
+            if !peer_candidates.contains(&gw) {
+                peer_candidates.push(gw);
+            }
+        }
+    }
+    let mut broadcasts = vec![Ipv4Addr::BROADCAST];
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if v4.ip.is_loopback() {
+                    continue;
+                }
+                if let Some(bcast) = v4.broadcast {
+                    if !broadcasts.contains(&bcast) {
+                        broadcasts.push(bcast);
+                    }
+                }
+                let oct = v4.ip.octets();
+                if soundy_core::classify_interface_kind(&iface.name, oct) == "usb_tether" {
+                    let gw = Ipv4Addr::new(oct[0], oct[1], oct[2], 1);
+                    if !peer_candidates.contains(&gw) {
+                        peer_candidates.push(gw);
+                    }
+                }
+            }
+        }
+    }
+    for peer in peer_candidates.into_iter().take(6) {
+        if probe_http_soundy(SocketAddr::new(peer.into(), 4400)) {
+            return Some(format!("http://{peer}:4400"));
+        }
+    }
+
+    // 3. Broadcast UDP discovery across global & subnet broadcasts (Wi-Fi + USB Tether).
     let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.set_broadcast(true).ok()?;
     socket.set_read_timeout(Some(Duration::from_millis(250))).ok()?;
     let probe = br#"{"app":"soundy","type":"probe"}"#;
-    for port in DISCOVERY_BASE_PORT..(DISCOVERY_BASE_PORT + DISCOVERY_SPAN) {
-        let _ = socket.send_to(probe, SocketAddrV4::new(Ipv4Addr::BROADCAST, port));
+    for bcast in broadcasts {
+        for port in DISCOVERY_BASE_PORT..(DISCOVERY_BASE_PORT + DISCOVERY_SPAN) {
+            let _ = socket.send_to(probe, SocketAddrV4::new(bcast, port));
+        }
     }
     let deadline = std::time::Instant::now() + timeout;
     let mut buf = [0u8; 2048];
@@ -322,8 +561,24 @@ pub fn server_base_from_mixer_url(url: &str) -> String {
     trimmed.strip_suffix("/mixer").unwrap_or(trimmed).to_string()
 }
 
+pub fn extract_base_and_pin(input: &str) -> (String, Option<String>) {
+    let raw = input.trim();
+    if let Some((before_q, query)) = raw.split_once('?') {
+        let mut pin = None;
+        for part in query.split('&') {
+            if let Some(val) = part.strip_prefix("pin=") {
+                if !val.trim().is_empty() {
+                    pin = Some(val.trim().to_string());
+                }
+            }
+        }
+        return (normalize_base(before_q), pin);
+    }
+    (normalize_base(raw), None)
+}
+
 pub fn normalize_base(input: &str) -> String {
-    let mut s = input.trim().to_string();
+    let mut s = input.split('?').next().unwrap_or("").trim().to_string();
     if s.is_empty() {
         return String::new();
     }
@@ -346,6 +601,10 @@ pub fn normalize_base(input: &str) -> String {
 }
 
 pub fn ws_url_for(base: &str) -> String {
+    ws_url_for_pin(base, "")
+}
+
+pub fn ws_url_for_pin(base: &str, pin: &str) -> String {
     let base = normalize_base(base);
     let ws = if let Some(rest) = base.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -354,7 +613,12 @@ pub fn ws_url_for(base: &str) -> String {
     } else {
         format!("ws://{base}")
     };
-    format!("{ws}/ws?role=mixer")
+    let clean = pin.trim();
+    if clean.is_empty() {
+        format!("{ws}/ws?role=mixer")
+    } else {
+        format!("{ws}/ws?role=mixer&pin={clean}")
+    }
 }
 
 pub fn fmt_time(seconds: f32) -> String {
@@ -418,23 +682,42 @@ mod tests {
         assert_eq!(fmt_time(-1.0), "0:00");
         assert_eq!(fmt_time(0.0), "0:00");
         assert_eq!(fmt_time(4.25), "4.2s");
-        assert_eq!(fmt_time(65.9), "1:05");
+        assert_eq!(fmt_time(75.9), "1:15");
     }
 
     #[test]
     fn probes_soundy_over_tcp_tunnel() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req = [0u8; 256];
-                let _ = stream.read(&mut req);
-                let _ = stream.write_all(
-                    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"libraryDir\":\"/lib\",\"port\":4400}",
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = conn.read(&mut req);
+                let body = r#"{"libraryDir":"C:/lib","port":4400,"lanUrl":"http://127.0.0.1:4400/mixer","version":"0.3.0","discovery":null,"apk":null}"#;
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
                 );
+                let _ = conn.write_all(resp.as_bytes());
             }
         });
         assert!(probe_http_soundy(addr));
         let _ = handle.join();
+    }
+
+    #[test]
+    fn parses_proc_net_arp_and_route_for_tether_peers() {
+        let arp = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                   192.168.42.129   0x1         0x2         aa:bb:cc:dd:ee:ff     *        rndis0\n\
+                   192.168.1.1      0x1         0x0         00:00:00:00:00:00     *        wlan0\n";
+        assert_eq!(parse_proc_net_arp(arp), vec![Ipv4Addr::new(192, 168, 42, 129)]);
+
+        let route = "Iface\tDestination\tGateway\tFlags\n\
+                     rndis0\t00000000\t812AA8C0\t0003\n";
+        assert_eq!(
+            parse_proc_net_route_gateways(route),
+            vec![Ipv4Addr::new(192, 168, 42, 129)]
+        );
     }
 }

@@ -2,18 +2,21 @@
 //!
 //! Every library sound is decoded once into a `SamplesBuffer` when it arrives
 //! from the server, so a pad press starts a new voice immediately. Each voice
-//! is its own rodio `Player` connected to the shared output mixer, which gives
-//! us overlapping playback, per-voice gain/mute, looping and fade-out while a
-//! master volume is applied on top.
-//!
-//! If the machine has no audio output device (for example in a headless smoke
-//! run) the engine still tracks voices and their timing, it just stays silent.
+//! wraps a metered `rodio::Player` connected to the active output mixer, giving
+//! us overlapping playback, per-voice gain/mute, looping, real-time VU metering,
+//! seeking, fade-in/fade-out, delayed triggers, auto-ducking, and PFL cueing.
 
 use std::io::Cursor;
-use std::time::Instant;
+use std::num::NonZero;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait};
 use rodio::buffer::SamplesBuffer;
+use rodio::source::SeekError;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use soundy_core::DuckRole;
 
 /// A decoded library sound. `SamplesBuffer` holds its samples behind an `Arc`,
 /// so cloning it per playback voice is cheap.
@@ -55,6 +58,148 @@ where
     Ok(Decoded { buffer, duration })
 }
 
+/// Enumerates usable output device names on the host.
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(desc) = dev.description() {
+            let name = desc.name().trim().to_string();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn open_sink_named(preferred: Option<&str>) -> Option<MixerDeviceSink> {
+    if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devices) = cpal::default_host().output_devices() {
+            for dev in devices {
+                let matches = dev
+                    .description()
+                    .map(|d| d.name().eq_ignore_ascii_case(target))
+                    .unwrap_or(false);
+                if matches {
+                    if let Ok(builder) = DeviceSinkBuilder::from_device(dev) {
+                        if let Ok(sink) = builder.open_sink_or_fallback() {
+                            return Some(sink);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DeviceSinkBuilder::open_default_sink().ok()
+}
+
+/// Lock-free peak-metering wrapper around any `rodio::Source`.
+struct MeteredSource<S> {
+    inner: S,
+    peak_bits: Arc<AtomicU32>,
+    local_peak: f32,
+    sample_counter: u16,
+}
+
+impl<S> MeteredSource<S> {
+    fn new(inner: S, peak_bits: Arc<AtomicU32>) -> Self {
+        Self {
+            inner,
+            peak_bits,
+            local_peak: 0.0,
+            sample_counter: 0,
+        }
+    }
+
+    #[inline]
+    fn flush_peak(&mut self) {
+        let bits = self.local_peak.to_bits();
+        loop {
+            let cur = self.peak_bits.load(Ordering::Relaxed);
+            if f32::from_bits(cur) >= self.local_peak {
+                break;
+            }
+            if self
+                .peak_bits
+                .compare_exchange_weak(cur, bits, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        self.local_peak = 0.0;
+    }
+}
+
+impl<S: Source> Iterator for MeteredSource<S> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.inner.next()?;
+        let abs = s.abs();
+        if abs > self.local_peak {
+            self.local_peak = abs;
+        }
+        self.sample_counter = self.sample_counter.wrapping_add(1);
+        if self.sample_counter & 127 == 0 {
+            self.flush_peak();
+        }
+        Some(s)
+    }
+}
+
+impl<S: Source> Source for MeteredSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PlayOptions {
+    pub gain: f32,
+    pub looping: bool,
+    pub fade_in: f32,
+    pub fade_out: f32,
+    pub delay_secs: f32,
+    pub duck_role: DuckRole,
+    pub duck_depth: f32,
+}
+
+impl Default for PlayOptions {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            looping: false,
+            fade_in: 0.01,
+            fade_out: 0.08,
+            delay_secs: 0.0,
+            duck_role: DuckRole::Normal,
+            duck_depth: 0.25,
+        }
+    }
+}
+
 /// One live sound shown in Now Playing and published to phones.
 pub struct Instance {
     pub iid: u64,
@@ -65,9 +210,19 @@ pub struct Instance {
     pub muted: bool,
     pub looping: bool,
     pub duration: f32,
+    pub peak: f32,
+    pub fade_out: f32,
+    pub duck_role: DuckRole,
+    pub duck_depth: f32,
+    pub pending_delay: f32,
+    start_at: Instant,
     started_at: Instant,
+    base_pos: f32,
+    resumed_at: Instant,
     fade_in: f32,
     smoothed_volume: f32,
+    duck_envelope: f32,
+    raw_peak: Arc<AtomicU32>,
     buffer: SamplesBuffer,
     player: Option<Player>,
 }
@@ -79,40 +234,99 @@ struct DyingVoice {
     start_volume: f32,
 }
 
+struct CueVoice {
+    player: Player,
+}
+
 pub struct SoundEngine {
     sink: Option<MixerDeviceSink>,
+    cue_sink: Option<MixerDeviceSink>,
+    main_device: Option<String>,
+    cue_device: Option<String>,
     pub master: f32,
+    pub master_muted: bool,
+    pub master_peak: f32,
+    pub master_clipping: bool,
+    clip_until: Option<Instant>,
     seq: u64,
     instances: Vec<Instance>,
     dying: Vec<DyingVoice>,
+    cues: Vec<CueVoice>,
     last_tick: Instant,
     pub audio_available: bool,
+    pub cue_available: bool,
 }
 
 impl SoundEngine {
     pub fn new(master: f32) -> Self {
-        let (sink, audio_available) = match DeviceSinkBuilder::open_default_sink() {
-            Ok(sink) => (Some(sink), true),
-            Err(err) => {
-                eprintln!("soundy-desktop: no audio output device ({err}); playback will be silent");
-                (None, false)
-            }
-        };
+        Self::with_devices(master, None, None)
+    }
+
+    pub fn with_devices(
+        master: f32,
+        main_device: Option<String>,
+        cue_device: Option<String>,
+    ) -> Self {
+        let sink = open_sink_named(main_device.as_deref());
+        let audio_available = sink.is_some();
+        if !audio_available {
+            eprintln!("soundy-desktop: no audio output device; playback will be silent");
+        }
+        let cue_sink = cue_device
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|name| open_sink_named(Some(name)));
+        let cue_available = cue_sink.is_some();
         Self {
             sink,
+            cue_sink,
+            main_device,
+            cue_device,
             master: master.clamp(0.0, 1.0),
+            master_muted: false,
+            master_peak: 0.0,
+            master_clipping: false,
+            clip_until: None,
             seq: 0,
             instances: Vec::new(),
             dying: Vec::new(),
+            cues: Vec::new(),
             last_tick: Instant::now(),
             audio_available,
+            cue_available,
         }
     }
 
-    fn make_player(&self, buffer: &SamplesBuffer) -> Option<Player> {
+    pub fn main_device(&self) -> Option<&str> {
+        self.main_device.as_deref()
+    }
+
+    pub fn cue_device(&self) -> Option<&str> {
+        self.cue_device.as_deref()
+    }
+
+    pub fn set_output_devices(
+        &mut self,
+        main_device: Option<String>,
+        cue_device: Option<String>,
+    ) {
+        self.main_device = main_device.filter(|s| !s.trim().is_empty());
+        self.cue_device = cue_device.filter(|s| !s.trim().is_empty());
+        let _ = self.stop_all(0.05);
+        self.stop_all_cues();
+        self.sink = open_sink_named(self.main_device.as_deref());
+        self.audio_available = self.sink.is_some();
+        self.cue_sink = self
+            .cue_device
+            .as_deref()
+            .and_then(|name| open_sink_named(Some(name)));
+        self.cue_available = self.cue_sink.is_some();
+    }
+
+    fn make_player(&self, buffer: &SamplesBuffer, peak_bits: Arc<AtomicU32>) -> Option<Player> {
         let sink = self.sink.as_ref()?;
         let player = Player::connect_new(sink.mixer());
-        player.append(buffer.clone());
+        player.append(MeteredSource::new(buffer.clone(), peak_bits));
         player.set_volume(0.0);
         Some(player)
     }
@@ -125,7 +339,16 @@ impl SoundEngine {
         scene: Option<String>,
         looping: bool,
     ) -> u64 {
-        self.play_with(decoded, track_id, name, scene, 1.0, looping, 0.01)
+        self.play_with_options(
+            decoded,
+            track_id,
+            name,
+            scene,
+            PlayOptions {
+                looping,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn play_with(
@@ -138,26 +361,90 @@ impl SoundEngine {
         looping: bool,
         fade_in: f32,
     ) -> u64 {
+        self.play_with_options(
+            decoded,
+            track_id,
+            name,
+            scene,
+            PlayOptions {
+                gain,
+                looping,
+                fade_in,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn play_with_options(
+        &mut self,
+        decoded: &Decoded,
+        track_id: &str,
+        name: &str,
+        scene: Option<String>,
+        opts: PlayOptions,
+    ) -> u64 {
         self.seq = self.seq.wrapping_add(1).max(1);
         let iid = self.seq;
-        let player = self.make_player(&decoded.buffer);
+        let now = Instant::now();
+        let delay = clamp_f32(opts.delay_secs, 0.0, 30.0);
+        let raw_peak = Arc::new(AtomicU32::new(0));
+        let player = if delay <= 0.005 {
+            self.make_player(&decoded.buffer, raw_peak.clone())
+        } else {
+            None
+        };
+        let start_at = if delay <= 0.005 {
+            now
+        } else {
+            now + Duration::from_secs_f32(delay)
+        };
         self.instances.push(Instance {
             iid,
             track_id: track_id.to_string(),
             name: name.to_string(),
             scene,
-            gain: clamp_f32(gain, 0.0, 1.5),
+            gain: clamp_f32(opts.gain, 0.0, 1.5),
             muted: false,
-            looping,
+            looping: opts.looping,
             duration: decoded.duration,
-            started_at: Instant::now(),
-            fade_in: clamp_f32(fade_in, 0.0, 10.0),
+            peak: 0.0,
+            fade_out: clamp_f32(opts.fade_out, 0.0, 10.0),
+            duck_role: opts.duck_role,
+            duck_depth: clamp_f32(opts.duck_depth, 0.05, 1.0),
+            pending_delay: if delay > 0.005 { delay } else { 0.0 },
+            start_at,
+            started_at: start_at,
+            base_pos: 0.0,
+            resumed_at: start_at,
+            fade_in: clamp_f32(opts.fade_in, 0.0, 10.0),
             smoothed_volume: 0.0,
+            duck_envelope: 1.0,
+            raw_peak,
             buffer: decoded.buffer.clone(),
             player,
         });
         self.tick();
         iid
+    }
+
+    /// Plays a preview onto the headphone cue (`cue_sink`) without touching
+    /// main output or remote state. Returns `false` if no cue sink is configured.
+    pub fn preview_cue(&mut self, decoded: &Decoded, gain: f32) -> bool {
+        self.stop_all_cues();
+        let Some(sink) = &self.cue_sink else {
+            return false;
+        };
+        let player = Player::connect_new(sink.mixer());
+        player.append(decoded.buffer.clone());
+        player.set_volume(clamp_f32(gain, 0.0, 1.5));
+        self.cues.push(CueVoice { player });
+        true
+    }
+
+    pub fn stop_all_cues(&mut self) {
+        for cue in self.cues.drain(..) {
+            cue.player.stop();
+        }
     }
 
     pub fn rename_track(&mut self, old_id: &str, new_id: &str, new_name: &str) {
@@ -193,6 +480,34 @@ impl SoundEngine {
         true
     }
 
+    pub fn seek(&mut self, iid: u64, pos_secs: f32) -> bool {
+        let Some(inst) = self.instances.iter_mut().find(|inst| inst.iid == iid) else {
+            return false;
+        };
+        if inst.pending_delay > 0.0 {
+            return false;
+        }
+        let max_pos = (inst.duration - 0.05).max(0.0);
+        let target = clamp_f32(pos_secs, 0.0, max_pos);
+        inst.base_pos = target;
+        inst.resumed_at = Instant::now();
+        if let Some(player) = &inst.player {
+            let dur = Duration::from_secs_f32(target);
+            if player.try_seek(dur).is_err() {
+                if let Some(sink) = &self.sink {
+                    player.stop();
+                    let next = Player::connect_new(sink.mixer());
+                    let mut source = inst.buffer.clone();
+                    let _ = source.try_seek(dur);
+                    next.append(MeteredSource::new(source, inst.raw_peak.clone()));
+                    next.set_volume(inst.smoothed_volume);
+                    inst.player = Some(next);
+                }
+            }
+        }
+        true
+    }
+
     pub fn stop(&mut self, iid: u64, fade: f32) -> bool {
         let Some(index) = self.instances.iter().position(|inst| inst.iid == iid) else {
             return false;
@@ -209,6 +524,11 @@ impl SoundEngine {
         true
     }
 
+    pub fn stop_with_default_fade(&mut self, iid: u64) -> bool {
+        let fade = self.find(iid).map(|i| i.fade_out).unwrap_or(0.08);
+        self.stop(iid, fade)
+    }
+
     pub fn stop_all(&mut self, fade: f32) -> usize {
         let ids: Vec<u64> = self.instances.iter().map(|inst| inst.iid).collect();
         let mut stopped = 0;
@@ -220,15 +540,15 @@ impl SoundEngine {
         stopped
     }
 
-    pub fn stop_track(&mut self, track_id: &str, fade: f32) -> usize {
-        let ids: Vec<u64> = self
+    pub fn stop_track(&mut self, track_id: &str, fade_override: Option<f32>) -> usize {
+        let targets: Vec<(u64, f32)> = self
             .instances
             .iter()
             .filter(|inst| inst.track_id == track_id)
-            .map(|inst| inst.iid)
+            .map(|inst| (inst.iid, fade_override.unwrap_or(inst.fade_out)))
             .collect();
         let mut stopped = 0;
-        for iid in ids {
+        for (iid, fade) in targets {
             if self.stop(iid, fade) {
                 stopped += 1;
             }
@@ -238,6 +558,15 @@ impl SoundEngine {
 
     pub fn set_master(&mut self, value: f32) {
         self.master = clamp_f32(value, 0.0, 1.0);
+    }
+
+    pub fn set_master_muted(&mut self, muted: bool) {
+        self.master_muted = muted;
+    }
+
+    pub fn clear_clip_warning(&mut self) {
+        self.master_clipping = false;
+        self.clip_until = None;
     }
 
     pub fn list(&self) -> &[Instance] {
@@ -263,7 +592,10 @@ impl SoundEngine {
         let Some(inst) = self.find(iid) else {
             return 0.0;
         };
-        let elapsed = inst.started_at.elapsed().as_secs_f32();
+        if inst.pending_delay > 0.0 {
+            return 0.0;
+        }
+        let elapsed = inst.base_pos + inst.resumed_at.elapsed().as_secs_f32();
         if inst.looping && inst.duration > 0.0 {
             elapsed % inst.duration
         } else {
@@ -271,40 +603,99 @@ impl SoundEngine {
         }
     }
 
-    /// Advances fades, applies volumes and retires finished voices. Call this
-    /// regularly (the UI requests a repaint every 50 ms while open).
+    /// Advances delays, ducking envelopes, fades, meters and retires finished voices.
     pub fn tick(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32().clamp(0.0, 0.25);
         self.last_tick = now;
 
+        // Prune finished cue previews.
+        self.cues.retain(|cue| !cue.player.empty());
+
+        // Check if any unmuted non-delayed DuckOthers voice is active.
+        let mut active_duck_target = 1.0f32;
+        for inst in &self.instances {
+            if inst.pending_delay <= 0.0
+                && !inst.muted
+                && inst.duck_role == DuckRole::DuckOthers
+                && inst.gain > 0.01
+            {
+                active_duck_target = active_duck_target.min(inst.duck_depth.clamp(0.05, 1.0));
+            }
+        }
+
         let mut finished: Vec<usize> = Vec::new();
-        let master = self.master;
+        let effective_master = if self.master_muted { 0.0 } else { self.master };
         let sink = self.sink.as_ref();
+        let mut combined_peak = 0.0f32;
+
         for (index, inst) in self.instances.iter_mut().enumerate() {
-            let elapsed = inst.started_at.elapsed().as_secs_f32();
+            // Check pending delay trigger first.
+            if inst.pending_delay > 0.0 {
+                if now >= inst.start_at {
+                    inst.pending_delay = 0.0;
+                    inst.started_at = now;
+                    inst.resumed_at = now;
+                    inst.base_pos = 0.0;
+                    if let Some(sink) = sink {
+                        let player = Player::connect_new(sink.mixer());
+                        player.append(MeteredSource::new(
+                            inst.buffer.clone(),
+                            inst.raw_peak.clone(),
+                        ));
+                        player.set_volume(0.0);
+                        inst.player = Some(player);
+                    }
+                } else {
+                    inst.pending_delay = (inst.start_at - now).as_secs_f32().max(0.0);
+                    inst.peak = 0.0;
+                    continue;
+                }
+            }
+
+            let play_elapsed = inst.base_pos + inst.resumed_at.elapsed().as_secs_f32();
+            let env_elapsed = inst.started_at.elapsed().as_secs_f32();
 
             let ended = match &inst.player {
                 Some(player) => player.empty(),
-                None => !inst.looping && inst.duration > 0.0 && elapsed >= inst.duration,
+                None => !inst.looping && inst.duration > 0.0 && play_elapsed >= inst.duration,
             };
             if ended {
                 if inst.looping {
+                    inst.base_pos = 0.0;
+                    inst.resumed_at = now;
                     if inst.player.is_some() {
                         if let Some(sink) = sink {
                             let player = Player::connect_new(sink.mixer());
-                            player.append(inst.buffer.clone());
+                            player.append(MeteredSource::new(
+                                inst.buffer.clone(),
+                                inst.raw_peak.clone(),
+                            ));
                             player.set_volume(inst.smoothed_volume);
                             inst.player = Some(player);
                         }
                     }
                 } else {
                     finished.push(index);
+                    continue;
                 }
             }
 
+            let target_duck = if inst.duck_role == DuckRole::MusicBed {
+                active_duck_target
+            } else {
+                1.0
+            };
+            let duck_tau = if target_duck < inst.duck_envelope {
+                0.04
+            } else {
+                0.28
+            };
+            let duck_alpha = 1.0 - (-dt / duck_tau).exp();
+            inst.duck_envelope += (target_duck - inst.duck_envelope) * duck_alpha;
+
             let fade = if inst.fade_in > 0.0 {
-                (elapsed / inst.fade_in).clamp(0.0, 1.0)
+                (env_elapsed / inst.fade_in).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -313,7 +704,7 @@ impl SoundEngine {
             } else {
                 inst.gain.clamp(0.0, 1.5)
             };
-            let target = base_gain * master * fade;
+            let target = base_gain * effective_master * fade * inst.duck_envelope;
             let alpha = 1.0 - (-dt / 0.012).exp();
             inst.smoothed_volume += (target - inst.smoothed_volume) * alpha;
             if target <= 0.0001 && inst.smoothed_volume < 0.0005 {
@@ -322,7 +713,38 @@ impl SoundEngine {
             if let Some(player) = &inst.player {
                 player.set_volume(inst.smoothed_volume);
             }
+
+            // Read & smooth post-fader peak level for meters.
+            let raw = f32::from_bits(inst.raw_peak.swap(0, Ordering::Relaxed));
+            let post_fader = if self.sink.is_some() {
+                let effective_track_vol = base_gain * fade * inst.duck_envelope;
+                (raw * effective_track_vol).clamp(0.0, 1.5)
+            } else if inst.muted {
+                0.0
+            } else {
+                // Synthetic level indicator when running headless without audio device.
+                (base_gain * 0.45).clamp(0.0, 1.2)
+            };
+            let fall = (inst.peak - dt * 2.4).max(0.0);
+            inst.peak = post_fader.max(fall);
+            combined_peak += (raw * inst.smoothed_volume).max(0.0);
         }
+
+        if self.sink.is_none() {
+            combined_peak = self
+                .instances
+                .iter()
+                .filter(|i| i.pending_delay <= 0.0 && !i.muted)
+                .map(|i| i.peak * effective_master)
+                .sum();
+        }
+        let m_fall = (self.master_peak - dt * 2.4).max(0.0);
+        self.master_peak = combined_peak.min(1.5).max(m_fall);
+        if combined_peak >= 0.99 {
+            self.clip_until = Some(now + Duration::from_millis(1500));
+        }
+        self.master_clipping = self.clip_until.map(|until| now < until).unwrap_or(false);
+
         if !finished.is_empty() {
             let mut keep = Vec::with_capacity(self.instances.len() - finished.len());
             for (index, inst) in self.instances.drain(..).enumerate() {
@@ -336,7 +758,7 @@ impl SoundEngine {
         let mut dying_done: Vec<usize> = Vec::new();
         for (index, voice) in self.dying.iter_mut().enumerate() {
             let t = (voice.started_at.elapsed().as_secs_f32() / voice.fade).clamp(0.0, 1.0);
-            let volume = voice.start_volume * (1.0 - t) * master;
+            let volume = voice.start_volume * (1.0 - t) * (if self.master_muted { 0.0 } else { 1.0 });
             voice.player.set_volume(volume.max(0.0));
             if t >= 1.0 {
                 dying_done.push(index);
@@ -367,12 +789,10 @@ fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    fn tiny_wav() -> Vec<u8> {
-        // 0.25 s of mono 8 kHz 16-bit silence with a valid WAV header.
+    fn tiny_wav_tone(amp: i16) -> Vec<u8> {
         let sample_rate: u32 = 8000;
-        let samples: u32 = 2000;
+        let samples: u32 = 2000; // 0.25 s
         let data_len = samples * 2;
         let mut out = Vec::new();
         out.extend_from_slice(b"RIFF");
@@ -388,8 +808,20 @@ mod tests {
         out.extend_from_slice(&16u16.to_le_bytes());
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
-        out.resize(out.len() + data_len as usize, 0);
+        for i in 0..samples {
+            let v = if amp == 0 {
+                0i16
+            } else {
+                let phase = (i as f32 * 440.0 * std::f32::consts::TAU) / sample_rate as f32;
+                (phase.sin() * amp as f32) as i16
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
         out
+    }
+
+    fn tiny_wav() -> Vec<u8> {
+        tiny_wav_tone(0)
     }
 
     #[test]
@@ -401,10 +833,6 @@ mod tests {
     #[test]
     fn voice_lifecycle_without_audio_device() {
         let mut engine = SoundEngine::new(0.8);
-        if engine.audio_available {
-            // Do not require an output device in tests, but if one exists the
-            // lifecycle below still applies.
-        }
         let decoded = decode_audio(tiny_wav()).unwrap();
         let iid = engine.play(&decoded, "abc123abc123", "Tiny", Some("Scene".into()), false);
         assert_eq!(engine.active_count(), 1);
@@ -429,7 +857,7 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(engine.count_for_track("abc123abc123"), 2);
         assert!(engine.find(b).unwrap().looping);
-        assert_eq!(engine.stop_track("abc123abc123", 0.05), 2);
+        assert_eq!(engine.stop_track("abc123abc123", Some(0.05)), 2);
         assert_eq!(engine.active_count(), 0);
     }
 
@@ -438,8 +866,8 @@ mod tests {
         let mut engine = SoundEngine::new(1.0);
         let decoded = decode_audio(tiny_wav()).unwrap();
         let iid = engine.play(&decoded, "abc123abc123", "Tiny", None, false);
-        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
             engine.tick();
             if engine.find(iid).is_none() {
@@ -461,6 +889,78 @@ mod tests {
         assert_eq!(engine.active_count(), 1);
         engine.stop(iid, 0.01);
         assert_eq!(engine.active_count(), 0);
+    }
+
+    #[test]
+    fn seek_updates_position_and_master_mute_silences() {
+        let mut engine = SoundEngine::new(0.9);
+        let decoded = decode_audio(tiny_wav_tone(12000)).unwrap();
+        let iid = engine.play(&decoded, "abc123abc123", "Tone", None, true);
+        assert!(engine.seek(iid, 0.12));
+        let pos = engine.position(iid);
+        assert!(pos >= 0.11, "expected seek >= 0.11, got {pos}");
+        engine.set_master_muted(true);
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(12));
+            engine.tick();
+        }
+        assert!(engine.master_muted);
+        assert!(engine.find(iid).unwrap().smoothed_volume < 0.05);
+        engine.stop(iid, 0.01);
+    }
+
+    #[test]
+    fn delayed_cue_counts_down_and_auto_ducking_attenuates_bed() {
+        let mut engine = SoundEngine::new(1.0);
+        let decoded = decode_audio(tiny_wav_tone(8000)).unwrap();
+        let delayed = engine.play_with_options(
+            &decoded,
+            "del111222333",
+            "Delayed",
+            None,
+            PlayOptions {
+                delay_secs: 0.18,
+                looping: true,
+                ..Default::default()
+            },
+        );
+        assert!(engine.find(delayed).unwrap().pending_delay > 0.05);
+        std::thread::sleep(Duration::from_millis(220));
+        engine.tick();
+        assert_eq!(engine.find(delayed).unwrap().pending_delay, 0.0);
+
+        let bed = engine.play_with_options(
+            &decoded,
+            "bed111222333",
+            "Bed",
+            None,
+            PlayOptions {
+                looping: true,
+                duck_role: DuckRole::MusicBed,
+                duck_depth: 0.2,
+                ..Default::default()
+            },
+        );
+        let sfx = engine.play_with_options(
+            &decoded,
+            "sfx111222333",
+            "Voice",
+            None,
+            PlayOptions {
+                looping: true,
+                duck_role: DuckRole::DuckOthers,
+                duck_depth: 0.2,
+                ..Default::default()
+            },
+        );
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(20));
+            engine.tick();
+        }
+        assert!(engine.find(bed).unwrap().duck_envelope < 0.4);
+        engine.stop(sfx, 0.01);
+        engine.stop(bed, 0.01);
+        engine.stop(delayed, 0.01);
     }
 
     #[test]

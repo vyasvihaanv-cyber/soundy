@@ -700,7 +700,12 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
             "folder": "Act 1/SFX",
             "gain": 0.65,
             "looping": true,
-            "fadeIn": 0.5
+            "fadeIn": 0.5,
+            "fadeOut": 1.25,
+            "delaySecs": 2.0,
+            "duckRole": "duckOthers",
+            "duckDepth": 0.3,
+            "hotkey": "F2"
         }),
     )
     .await;
@@ -714,7 +719,12 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
     assert!(!lib.join("Doors/Creak.wav").exists());
     assert_eq!(edit_json["scenes"][0]["tracks"], serde_json::json!([new_id, bell_id]));
     assert_eq!(edit_json["config"]["order"], serde_json::json!([bell_id, new_id]));
-    assert_eq!(edit_json["config"]["settings"][&new_id]["looping"], true);
+    let saved = &edit_json["config"]["settings"][&new_id];
+    assert_eq!(saved["looping"], true);
+    assert_eq!(saved["fadeOut"], 1.25);
+    assert_eq!(saved["delaySecs"], 2.0);
+    assert_eq!(saved["duckRole"], "duckOthers");
+    assert_eq!(saved["hotkey"], "F2");
 
     let del_res = send(port, "DELETE", &format!("/api/tracks/{new_id}"), &[], &[]).await;
     assert_eq!(del_res.status, 200);
@@ -723,6 +733,106 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
     assert_eq!(lib_after["tracks"].as_array().unwrap().len(), 1);
     assert_eq!(lib_after["scenes"][0]["tracks"], serde_json::json!([bell_id]));
 
+    handle.shutdown().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn pin_auth_permissions_and_show_export_work_end_to_end() {
+    let base = temp_base("access-export");
+    let lib = base.join("lib");
+    fs::create_dir_all(lib.join("Cue")).unwrap();
+    fs::write(lib.join("Cue/Chime.wav"), wav(1)).unwrap();
+
+    let mut cfg = config_for(&lib, 0);
+    cfg.pairing_pin = Some("1234".to_string());
+    cfg.permission = soundy_core::MixerPermission::MixerOnly;
+    let handle = start_server(cfg).await.unwrap();
+    let port = handle.info().port;
+
+    let info = get(port, "/api/info").await.json();
+    assert_eq!(info["pinRequired"], true);
+    assert_eq!(info["permission"], "mixerOnly");
+
+    let pairing = get(port, "/api/pairing").await.json();
+    assert!(pairing["url"].as_str().unwrap().ends_with("?pin=1234"));
+
+    // Connect desktop first.
+    let (mut desktop, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?role=desktop"))
+            .await
+            .unwrap();
+    let _ = desktop.next().await.unwrap();
+    let _ = desktop.next().await.unwrap();
+    let _ = desktop.next().await.unwrap();
+
+    // Missing/bad PIN mixer receives Close(4001).
+    let (mut bad_mixer, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?role=mixer&pin=9999"))
+            .await
+            .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), bad_mixer.next())
+        .await
+        .unwrap();
+    match closed {
+        Some(Ok(Message::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 4001),
+        other => panic!("expected Close(4001), got {other:?}"),
+    }
+
+    // Valid PIN connects cleanly; MixerOnly blocks `play` but relays `master`.
+    let (mut mixer, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?role=mixer&pin=1234"))
+            .await
+            .unwrap();
+    let _ = mixer.next().await.unwrap();
+    mixer
+        .send(Message::Text(
+            r#"{"type":"command","payload":{"action":"play","trackId":"0123456789ab"}}"#.into(),
+        ))
+        .await
+        .unwrap();
+    mixer
+        .send(Message::Text(
+            r#"{"type":"command","payload":{"action":"master","value":0.42}}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let cmd = loop {
+        let text = tokio::time::timeout(Duration::from_secs(2), desktop.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if val["type"] == "command" {
+            break val;
+        }
+    };
+    assert_eq!(cmd["payload"]["action"], "master");
+    assert_eq!(cmd["payload"]["value"], 0.42);
+
+    // Local POST /api/access updates to ReadOnly and clears PIN.
+    let acc = json(
+        "POST",
+        port,
+        "/api/access",
+        &serde_json::json!({ "pin": "", "permission": "readOnly" }),
+    )
+    .await;
+    assert_eq!(acc.status, 200);
+    assert_eq!(acc.json()["pinRequired"], false);
+    assert_eq!(acc.json()["permission"], "readOnly");
+
+    // GET /api/export returns a valid zip containing our audio file.
+    let exported = get(port, "/api/export").await;
+    assert_eq!(exported.status, 200);
+    assert_eq!(exported.headers.get("content-type").unwrap(), "application/zip");
+    assert!(exported.body.starts_with(b"PK\x03\x04"));
+
+    let _ = desktop.close(None).await;
+    let _ = mixer.close(None).await;
     handle.shutdown().await;
     let _ = fs::remove_dir_all(&base);
 }

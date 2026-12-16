@@ -329,6 +329,7 @@ async fn run() -> Result<i32, String> {
                     discovery: false,
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     apk_path: None,
+                    ..Default::default()
                 };
                 let handle = start_server(config)
                     .await

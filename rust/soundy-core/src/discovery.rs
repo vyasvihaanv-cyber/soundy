@@ -131,21 +131,66 @@ pub fn lan_address() -> Ipv4Addr {
     candidates.first().map(|(_, ip)| *ip).unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
+/// Classifies a local network interface adapter into `"usb_tether"`,
+/// `"wifi"`, `"ethernet"`, or `"other"`.
+pub fn classify_interface_kind(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "rndis",
+        "remote ndis",
+        "usb",
+        "android",
+        "apple mobile",
+        "tether",
+        "usb0",
+        "enx",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "usb_tether";
+    }
+    if ["wifi", "wi-fi", "wlan", "wireless"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return "wifi";
+    }
+    if ["ethernet", "eth", "lan", "realtek", "intel"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return "ethernet";
+    }
+    "other"
+}
+
 /// Returns all usable local IPv4 addresses (including USB-tethered RNDIS
-/// adapters) sorted with private LAN interfaces first.
+/// adapters) sorted with private LAN / USB-tether interfaces first.
 pub fn all_lan_addresses() -> Vec<(String, Ipv4Addr)> {
-    let mut candidates: Vec<(i32, String, Ipv4Addr)> = Vec::new();
+    all_lan_addresses_classified()
+        .into_iter()
+        .map(|(name, ip, _)| (name, ip))
+        .collect()
+}
+
+/// Same as [`all_lan_addresses`] with interface classification (`usb_tether`,
+/// `wifi`, `ethernet`, `other`).
+pub fn all_lan_addresses_classified() -> Vec<(String, Ipv4Addr, &'static str)> {
+    let mut candidates: Vec<(i32, String, Ipv4Addr, &'static str)> = Vec::new();
     for (name, ip, _mask) in ipv4_interfaces() {
         let lower = name_lower(&name);
         if is_virtual_name(&lower) || !is_usable(ip) {
             continue;
         }
-        candidates.push((score(&lower, ip), name, ip));
+        let kind = classify_interface_kind(&name);
+        let boost = if kind == "usb_tether" { 8 } else { 0 };
+        candidates.push((score(&lower, ip) + boost, name, ip, kind));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     candidates
         .into_iter()
-        .map(|(_, name, ip)| (name, ip))
+        .map(|(_, name, ip, kind)| (name, ip, kind))
         .collect()
 }
 

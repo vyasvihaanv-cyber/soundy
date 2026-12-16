@@ -157,6 +157,7 @@ impl SceneStore {
                         id,
                         name: name.clone(),
                         tracks: Vec::new(),
+                        hotkey: None,
                     });
                     self.scenes.len() - 1
                 }
@@ -291,10 +292,15 @@ fn parse_scene_values(input: &[Value]) -> Vec<Scene> {
                 }
             }
         }
+        let hotkey = object
+            .get("hotkey")
+            .and_then(Value::as_str)
+            .and_then(crate::track_config::clean_hotkey);
         scenes.push(Scene {
             id,
             name,
             tracks: clean_tracks(object.get("tracks")),
+            hotkey,
         });
     }
     scenes

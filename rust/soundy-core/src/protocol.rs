@@ -16,12 +16,24 @@ pub struct Track {
     pub url: String,
 }
 
+/// Permission level enforced on phone/WebUI mixer connections.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MixerPermission {
+    #[default]
+    Full,
+    MixerOnly,
+    ReadOnly,
+}
+
 /// A hand-built, ordered scene. Only sound ids are stored.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub id: String,
     pub name: String,
     pub tracks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -32,7 +44,7 @@ pub struct ApkInfo {
 }
 
 /// `GET /api/info`
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InfoResponse {
     pub library_dir: String,
@@ -41,6 +53,10 @@ pub struct InfoResponse {
     pub version: String,
     pub discovery: Option<u16>,
     pub apk: Option<ApkInfo>,
+    #[serde(default)]
+    pub pin_required: bool,
+    #[serde(default)]
+    pub permission: MixerPermission,
 }
 
 /// `GET /api/library`
@@ -90,6 +106,11 @@ pub struct TrackEditRequest {
     pub gain: Option<f32>,
     pub looping: Option<bool>,
     pub fade_in: Option<f32>,
+    pub fade_out: Option<f32>,
+    pub delay_secs: Option<f32>,
+    pub duck_role: Option<crate::DuckRole>,
+    pub duck_depth: Option<f32>,
+    pub hotkey: Option<String>,
 }
 
 /// Response body for `POST /api/tracks/{id}/edit`.
@@ -104,25 +125,47 @@ pub struct TrackEditResponse {
 }
 
 /// One usable local IPv4 address for pairing / USB tethering.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct AddressInfo {
     pub name: String,
     pub ip: String,
     pub url: String,
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// Commands the phone mixer sends to the desktop.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "action", rename_all = "lowercase")]
+#[serde(tag = "action", rename_all = "camelCase")]
 pub enum MixerCommand {
     Gain { iid: u64, value: f32 },
     Mute { iid: u64, value: bool },
+    Loop { iid: u64, value: bool },
+    Seek { iid: u64, pos: f32 },
     Stop { iid: u64 },
     Master { value: f32 },
+    MasterMute { value: bool },
+    Play {
+        #[serde(rename = "trackId")]
+        track_id: String,
+        #[serde(rename = "sceneId", default)]
+        scene_id: Option<String>,
+    },
+    StopTrack {
+        #[serde(rename = "trackId")]
+        track_id: String,
+    },
+    SelectScene {
+        #[serde(rename = "sceneId", default)]
+        scene_id: Option<String>,
+    },
+    NextScene,
+    PrevScene,
+    StopAll,
 }
 
 /// One live sound in the desktop's state snapshot.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackState {
     pub iid: u64,
@@ -135,10 +178,14 @@ pub struct TrackState {
     pub looping: bool,
     pub duration: f32,
     pub pos: f32,
+    #[serde(default)]
+    pub peak: f32,
+    #[serde(default)]
+    pub pending_delay: f32,
 }
 
 /// The scene header sent to the phone.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct SceneState {
     pub key: Option<String>,
     pub label: String,
@@ -146,7 +193,7 @@ pub struct SceneState {
     pub total: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct NextSceneState {
     pub label: String,
     pub index: usize,
@@ -154,10 +201,16 @@ pub struct NextSceneState {
 
 /// The desktop publishes this after every change; the server caches it for
 /// newly connected phones.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopState {
     pub master: f32,
+    #[serde(default)]
+    pub master_muted: bool,
+    #[serde(default)]
+    pub master_peak: f32,
+    #[serde(default)]
+    pub master_clipping: bool,
     pub tracks: Vec<TrackState>,
     pub scene: SceneState,
     pub next_scene: Option<NextSceneState>,
@@ -228,6 +281,7 @@ mod tests {
                 looping: false,
                 duration: 1.2,
                 pos: 0.1,
+                ..Default::default()
             }],
             scene: SceneState {
                 key: Some("abcdef".into()),
@@ -238,6 +292,7 @@ mod tests {
             next_scene: Some(NextSceneState { label: "Scene B".into(), index: 2 }),
             library_count: 2,
             sent_at: 123,
+            ..Default::default()
         };
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["tracks"][0]["trackId"], "0123456789ab");

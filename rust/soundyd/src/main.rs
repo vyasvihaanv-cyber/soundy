@@ -41,6 +41,7 @@ async fn main() {
         discovery: !cli.no_discovery,
         version: env!("CARGO_PKG_VERSION").to_string(),
         apk_path: cli.apk,
+        ..Default::default()
     };
 
     match start_server(config).await {
