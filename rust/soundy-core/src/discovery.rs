@@ -131,6 +131,24 @@ pub fn lan_address() -> Ipv4Addr {
     candidates.first().map(|(_, ip)| *ip).unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
+/// Returns all usable local IPv4 addresses (including USB-tethered RNDIS
+/// adapters) sorted with private LAN interfaces first.
+pub fn all_lan_addresses() -> Vec<(String, Ipv4Addr)> {
+    let mut candidates: Vec<(i32, String, Ipv4Addr)> = Vec::new();
+    for (name, ip, _mask) in ipv4_interfaces() {
+        let lower = name_lower(&name);
+        if is_virtual_name(&lower) || !is_usable(ip) {
+            continue;
+        }
+        candidates.push((score(&lower, ip), name, ip));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates
+        .into_iter()
+        .map(|(_, name, ip)| (name, ip))
+        .collect()
+}
+
 /// Picks the laptop's address that shares a subnet with the probing phone.
 pub fn address_for(remote: Ipv4Addr) -> Ipv4Addr {
     let interfaces = ipv4_interfaces();

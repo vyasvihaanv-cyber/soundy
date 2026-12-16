@@ -1,6 +1,9 @@
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
+
+pub const USB_TUNNEL_URL: &str = "http://127.0.0.1:4400";
 
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
@@ -44,6 +47,9 @@ pub struct NetHandle {
 impl NetHandle {
     pub fn connect(&self, url: String) {
         let _ = self.tx.send(NetCommand::Connect(url));
+    }
+    pub fn connect_usb(&self) {
+        let _ = self.tx.send(NetCommand::Connect(USB_TUNNEL_URL.to_string()));
     }
     pub fn discover(&self) {
         let _ = self.tx.send(NetCommand::Discover);
@@ -118,7 +124,7 @@ async fn run(
                                 }
                                 None => {
                                     let _ = inner.send(NetEvent::Status(ConnStatus::Error(
-                                        "No Soundy server found on this Wi-Fi. Enter the address shown on the laptop.".into(),
+                                        "No Soundy server found on Wi-Fi or USB. Tap USB if connected by cable, or enter the laptop address.".into(),
                                     )));
                                 }
                             }
@@ -254,7 +260,36 @@ pub fn parse_frame(text: &str) -> Option<NetEvent> {
     }
 }
 
+fn probe_http_soundy(addr: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    if stream
+        .write_all(b"GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    while buf.len() < 4096 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.contains("200") && text.contains("libraryDir")
+}
+
 fn discover_once(timeout: Duration) -> Option<String> {
+    // Check ADB reverse USB tunnel first (127.0.0.1:4400 refuses immediately if absent).
+    if probe_http_soundy(SocketAddr::from(([127, 0, 0, 1], 4400))) {
+        return Some(USB_TUNNEL_URL.to_string());
+    }
     let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.set_broadcast(true).ok()?;
     socket.set_read_timeout(Some(Duration::from_millis(250))).ok()?;
@@ -384,5 +419,22 @@ mod tests {
         assert_eq!(fmt_time(0.0), "0:00");
         assert_eq!(fmt_time(4.25), "4.2s");
         assert_eq!(fmt_time(65.9), "1:05");
+    }
+
+    #[test]
+    fn probes_soundy_over_tcp_tunnel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"libraryDir\":\"/lib\",\"port\":4400}",
+                );
+            }
+        });
+        assert!(probe_http_soundy(addr));
+        let _ = handle.join();
     }
 }

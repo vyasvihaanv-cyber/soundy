@@ -16,8 +16,9 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use soundy_core::{
-    parse_command, DesktopState, ImportResponse, InfoResponse, LibraryResponse, MixerCommand,
-    PairingResponse, Scene, Track,
+    parse_command, AddressInfo, DesktopState, ImportResponse, InfoResponse, LibraryResponse,
+    MixerCommand, PairingResponse, Scene, Track, TrackConfig, TrackEditRequest,
+    TrackEditResponse,
 };
 use soundyd::{start_server, ServerConfig, ServerHandle};
 use tokio::sync::{mpsc, Semaphore};
@@ -27,6 +28,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::audio::{decode_audio, Decoded};
+use crate::usb::{self, UsbSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct NetConfig {
@@ -45,9 +47,18 @@ pub enum NetCommand {
     State(DesktopState),
     Import { name: String, source: ImportSource },
     PutScenes(Vec<Scene>),
+    FetchTrackConfig,
+    PutTrackOrder(Vec<String>),
+    EditTrack { id: String, req: TrackEditRequest },
+    DeleteTrack(String),
     FetchPairing,
+    FetchAddresses,
     Reveal,
     RefreshLibrary,
+    UsbScan(u16),
+    UsbConnect { serial: String, port: u16 },
+    UsbDisconnect { serial: String, port: u16 },
+    UsbInstallApk { serial: String, port: u16 },
     Shutdown,
 }
 
@@ -57,9 +68,15 @@ pub enum NetEvent {
     Disconnected,
     Tracks(Vec<Track>),
     Scenes(Vec<Scene>),
+    TrackConfig(TrackConfig),
+    TrackEdited(Result<TrackEditResponse, String>),
+    TrackDeleted(Result<String, String>),
     Clients { mixers: usize, desktops: usize },
     Command(MixerCommand),
     Pairing(Result<PairingResponse, String>),
+    Addresses(Vec<AddressInfo>),
+    UsbStatus(UsbSnapshot),
+    UsbActionDone(Result<String, String>),
     ImportDone {
         name: String,
         result: Result<ImportResponse, String>,
@@ -96,8 +113,28 @@ impl NetHandle {
         self.send(NetCommand::PutScenes(scenes));
     }
 
+    pub fn fetch_track_config(&self) {
+        self.send(NetCommand::FetchTrackConfig);
+    }
+
+    pub fn put_track_order(&self, order: Vec<String>) {
+        self.send(NetCommand::PutTrackOrder(order));
+    }
+
+    pub fn edit_track(&self, id: String, req: TrackEditRequest) {
+        self.send(NetCommand::EditTrack { id, req });
+    }
+
+    pub fn delete_track(&self, id: String) {
+        self.send(NetCommand::DeleteTrack(id));
+    }
+
     pub fn fetch_pairing(&self) {
         self.send(NetCommand::FetchPairing);
+    }
+
+    pub fn fetch_addresses(&self) {
+        self.send(NetCommand::FetchAddresses);
     }
 
     pub fn reveal(&self) {
@@ -106,6 +143,22 @@ impl NetHandle {
 
     pub fn refresh_library(&self) {
         self.send(NetCommand::RefreshLibrary);
+    }
+
+    pub fn usb_scan(&self, port: u16) {
+        self.send(NetCommand::UsbScan(port));
+    }
+
+    pub fn usb_connect(&self, serial: String, port: u16) {
+        self.send(NetCommand::UsbConnect { serial, port });
+    }
+
+    pub fn usb_disconnect(&self, serial: String, port: u16) {
+        self.send(NetCommand::UsbDisconnect { serial, port });
+    }
+
+    pub fn usb_install_apk(&self, serial: String, port: u16) {
+        self.send(NetCommand::UsbInstallApk { serial, port });
     }
 
     pub fn shutdown(&self) {
@@ -243,6 +296,8 @@ async fn run_net(
                     Some(WsMsg::Connected) => {
                         let _ = session.ev.send(NetEvent::Connected);
                         session.spawn_info();
+                        session.spawn_track_config();
+                        session.spawn_addresses();
                     }
                     Some(WsMsg::Disconnected) => {
                         let _ = session.ev.send(NetEvent::Disconnected);
@@ -285,9 +340,18 @@ impl Session {
             }
             NetCommand::Import { name, source } => self.spawn_import(name, source),
             NetCommand::PutScenes(scenes) => self.spawn_put_scenes(scenes),
+            NetCommand::FetchTrackConfig => self.spawn_track_config(),
+            NetCommand::PutTrackOrder(order) => self.spawn_put_track_order(order),
+            NetCommand::EditTrack { id, req } => self.spawn_edit_track(id, req),
+            NetCommand::DeleteTrack(id) => self.spawn_delete_track(id),
             NetCommand::FetchPairing => self.spawn_pairing(),
+            NetCommand::FetchAddresses => self.spawn_addresses(),
             NetCommand::Reveal => self.spawn_reveal(),
             NetCommand::RefreshLibrary => self.spawn_refresh_library(),
+            NetCommand::UsbScan(port) => self.spawn_usb_scan(port),
+            NetCommand::UsbConnect { serial, port } => self.spawn_usb_connect(serial, port),
+            NetCommand::UsbDisconnect { serial, port } => self.spawn_usb_disconnect(serial, port),
+            NetCommand::UsbInstallApk { serial, port } => self.spawn_usb_install(serial, port),
             NetCommand::Shutdown => return true,
         }
         false
@@ -309,14 +373,163 @@ impl Session {
         });
     }
 
+    fn spawn_track_config(&mut self) {
+        let client = self.client.clone();
+        let url = format!("{}/api/tracks/config", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            if let Ok(config) = get_json::<TrackConfig>(&client, &url).await {
+                let _ = ev.send(NetEvent::TrackConfig(config));
+            }
+        });
+    }
+
+    fn spawn_addresses(&mut self) {
+        let client = self.client.clone();
+        let url = format!("{}/api/addresses", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            if let Ok(addrs) = get_json::<Vec<AddressInfo>>(&client, &url).await {
+                let _ = ev.send(NetEvent::Addresses(addrs));
+            }
+        });
+    }
+
+    fn spawn_put_track_order(&mut self, order: Vec<String>) {
+        let client = self.client.clone();
+        let url = format!("{}/api/tracks/order", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let response = client.put(&url).json(&json!({ "order": order })).send().await;
+            match response {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        let _ = ev.send(NetEvent::Toast(format!(
+                            "Could not save sound order: {}",
+                            parse_error(&text, status.as_u16())
+                        )));
+                    } else if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        if let Some(cfg) = v.get("config").and_then(|c| serde_json::from_value::<TrackConfig>(c.clone()).ok()) {
+                            let _ = ev.send(NetEvent::TrackConfig(cfg));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = ev.send(NetEvent::Toast(format!("Could not save sound order: {err}")));
+                }
+            }
+        });
+    }
+
+    fn spawn_edit_track(&mut self, id: String, req: TrackEditRequest) {
+        let client = self.client.clone();
+        let url = format!("{}/api/tracks/{id}/edit", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let result = async {
+                let resp = client.post(&url).json(&req).send().await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(parse_error(&text, status.as_u16()));
+                }
+                serde_json::from_str::<TrackEditResponse>(&text).map_err(|e| e.to_string())
+            }
+            .await;
+            let _ = ev.send(NetEvent::TrackEdited(result));
+        });
+    }
+
+    fn spawn_delete_track(&mut self, id: String) {
+        let client = self.client.clone();
+        let url = format!("{}/api/tracks/{id}", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let result = async {
+                let resp = client.delete(&url).send().await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(parse_error(&text, status.as_u16()));
+                }
+                Ok(id)
+            }
+            .await;
+            let _ = ev.send(NetEvent::TrackDeleted(result));
+        });
+    }
+
+    fn spawn_usb_scan(&mut self, port: u16) {
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            if let Ok(snapshot) = tokio::task::spawn_blocking(move || usb::scan_usb(port)).await {
+                let _ = ev.send(NetEvent::UsbStatus(snapshot));
+            }
+        });
+    }
+
+    fn spawn_usb_connect(&mut self, serial: String, port: u16) {
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let res = usb::connect_usb_device(&serial, port);
+                let snap = usb::scan_usb(port);
+                (res, snap)
+            })
+            .await;
+            if let Ok((res, snap)) = outcome {
+                let _ = ev.send(NetEvent::UsbStatus(snap));
+                let _ = ev.send(NetEvent::UsbActionDone(res));
+            }
+        });
+    }
+
+    fn spawn_usb_disconnect(&mut self, serial: String, port: u16) {
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let res = usb::disconnect_usb_device(&serial, port);
+                let snap = usb::scan_usb(port);
+                (res, snap)
+            })
+            .await;
+            if let Ok((res, snap)) = outcome {
+                let _ = ev.send(NetEvent::UsbStatus(snap));
+                let _ = ev.send(NetEvent::UsbActionDone(res));
+            }
+        });
+    }
+
+    fn spawn_usb_install(&mut self, serial: String, port: u16) {
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let res = usb::install_apk_usb(&serial);
+                let snap = usb::scan_usb(port);
+                (res, snap)
+            })
+            .await;
+            if let Ok((res, snap)) = outcome {
+                let _ = ev.send(NetEvent::UsbStatus(snap));
+                let _ = ev.send(NetEvent::UsbActionDone(res));
+            }
+        });
+    }
+
     fn spawn_refresh_library(&mut self) {
         let client = self.client.clone();
         let url = format!("{}/api/library", self.base);
+        let cfg_url = format!("{}/api/tracks/config", self.base);
         let ev = self.ev.clone();
         self.tasks.spawn(async move {
             if let Ok(library) = get_json::<LibraryResponse>(&client, &url).await {
                 let _ = ev.send(NetEvent::Tracks(library.tracks));
                 let _ = ev.send(NetEvent::Scenes(library.scenes));
+            }
+            if let Ok(cfg) = get_json::<TrackConfig>(&client, &cfg_url).await {
+                let _ = ev.send(NetEvent::TrackConfig(cfg));
             }
         });
     }

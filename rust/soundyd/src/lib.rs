@@ -1,6 +1,5 @@
-//! Soundy LAN server in Rust: REST API, WebSocket hub, UDP discovery and a
-//! library watcher. It serves no HTML; the desktop and Android clients are
-//! native.
+//! Soundy LAN server in Rust: REST API, WebSocket hub, UDP discovery,
+//! library watcher, and the embedded mobile WebUI served at `/` and `/mixer`.
 
 mod discovery;
 mod watcher;
@@ -17,16 +16,17 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use soundy_core::{
-    clean_name, lan_address, now_ms, random_hex, track_id, CoreError, ImportResponse, ImportSummary,
-    InfoResponse, Library, LibraryResponse, PairingResponse, Scene, SceneStore, Track,
-    MAX_IMPORT_BYTES,
+    all_lan_addresses, build_target_rel, clean_name, lan_address, now_ms, random_hex, track_id,
+    AddressInfo, CoreError, ImportResponse, ImportSummary, InfoResponse, Library, LibraryResponse,
+    PairingResponse, Scene, SceneStore, Track, TrackConfig, TrackConfigStore, TrackDefaults,
+    TrackEditRequest, TrackEditResponse, MAX_IMPORT_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -145,6 +145,7 @@ pub(crate) struct AppState {
     pub(crate) discovery_port: Option<u16>,
     pub(crate) library: RwLock<Library>,
     pub(crate) scenes: Mutex<SceneStore>,
+    pub(crate) track_config: Mutex<TrackConfigStore>,
     pub(crate) importing: AtomicBool,
     pub(crate) import_tmp: PathBuf,
     pub(crate) apk_path: Option<PathBuf>,
@@ -238,6 +239,8 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let library = Library::new(&config.library_dir)?;
     let mut scenes = SceneStore::new(&config.library_dir);
     scenes.load();
+    let mut track_config = TrackConfigStore::new(&config.library_dir);
+    track_config.load();
 
     let (listener, port) = if config.port == 0 {
         let listener = TcpListener::bind((config.host.as_str(), 0)).await?;
@@ -292,6 +295,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         discovery_port,
         library: RwLock::new(library),
         scenes: Mutex::new(scenes),
+        track_config: Mutex::new(track_config),
         importing: AtomicBool::new(false),
         import_tmp,
         apk_path: resolve_apk(config.apk_path),
@@ -346,6 +350,8 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     })
 }
 
+const MIXER_HTML: &str = include_str!("mixer.html");
+
 fn build_router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/info", get(api_info))
@@ -354,8 +360,17 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/scenes",
             put(api_put_scenes).layer(DefaultBodyLimit::max(512 * 1024)),
         )
+        .route("/tracks/config", get(api_track_config))
+        .route(
+            "/tracks/order",
+            put(api_put_track_order).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/tracks/{id}/settings", put(api_put_track_settings))
+        .route("/tracks/{id}/edit", post(api_edit_track))
+        .route("/tracks/{id}", delete(api_delete_track))
         .route("/audio/{id}", get(api_audio))
         .route("/pairing", get(api_pairing))
+        .route("/addresses", get(api_addresses))
         .route("/reveal", post(api_reveal))
         .route(
             "/import",
@@ -364,11 +379,23 @@ fn build_router(state: Arc<AppState>) -> Router {
         .fallback(api_not_found);
 
     Router::new()
+        .route("/", get(webui_mixer))
+        .route("/mixer", get(webui_mixer))
+        .route("/mixer/", get(webui_mixer))
         .nest("/api", api)
         .route("/ws", get(ws::ws_handler))
         .route("/soundy-mixer.apk", get(apk_download))
         .fallback(root_not_found)
         .with_state(state)
+}
+
+async fn webui_mixer() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(MIXER_HTML))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -382,7 +409,7 @@ async fn api_not_found() -> Response {
 async fn root_not_found() -> Response {
     json_error(
         StatusCode::NOT_FOUND,
-        "not found: Soundy has no web UI; use the desktop or phone app",
+        "not found: use /, /mixer, /api/*, or /ws",
     )
 }
 
@@ -452,6 +479,229 @@ async fn api_put_scenes(State(state): State<Arc<AppState>>, Json(body): Json<Val
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save scenes")
         }
     }
+}
+
+async fn api_addresses(State(state): State<Arc<AppState>>) -> Json<Vec<AddressInfo>> {
+    let addrs = all_lan_addresses()
+        .into_iter()
+        .map(|(name, ip)| {
+            let ip_s = ip.to_string();
+            AddressInfo {
+                name,
+                url: format!("http://{ip_s}:{}", state.port),
+                ip: ip_s,
+            }
+        })
+        .collect();
+    Json(addrs)
+}
+
+async fn api_track_config(State(state): State<Arc<AppState>>) -> Json<TrackConfig> {
+    Json(state.track_config.lock().unwrap().config())
+}
+
+#[derive(Deserialize)]
+struct TrackOrderBody {
+    order: Vec<String>,
+}
+
+async fn api_put_track_order(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TrackOrderBody>,
+) -> Response {
+    let saved = {
+        let mut cfg = state.track_config.lock().unwrap();
+        cfg.set_order(body.order)
+    };
+    match saved {
+        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response(),
+        Err(err) => {
+            tracing::error!("could not save track order: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save track order")
+        }
+    }
+}
+
+async fn api_put_track_settings(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(defaults): Json<TrackDefaults>,
+) -> Response {
+    {
+        let library = state.library.read().unwrap();
+        if library.find(&id).is_none() {
+            return json_error(StatusCode::NOT_FOUND, "Sound not found");
+        }
+    }
+    let saved = {
+        let mut cfg = state.track_config.lock().unwrap();
+        cfg.set_settings(&id, defaults)
+    };
+    match saved {
+        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response(),
+        Err(err) => {
+            tracing::error!("could not save track settings: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save track settings")
+        }
+    }
+}
+
+async fn api_edit_track(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<TrackEditRequest>,
+) -> Response {
+    let existing = {
+        let library = state.library.read().unwrap();
+        match library.find(&id) {
+            Some(track) => track.clone(),
+            None => return json_error(StatusCode::NOT_FOUND, "Sound not found"),
+        }
+    };
+
+    let target_rel = match build_target_rel(
+        &existing.rel,
+        &existing.ext,
+        req.name.as_deref(),
+        req.folder.as_deref(),
+    ) {
+        Ok(rel) => rel,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
+    };
+
+    let mut active_id = existing.id.clone();
+    if target_rel != existing.rel {
+        let src_path = state.library_dir.join(existing.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let dst_path = state.library_dir.join(target_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if dst_path.exists() {
+            return json_error(StatusCode::CONFLICT, "Another sound already uses that name and folder");
+        }
+        if let Some(parent) = dst_path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not create folder: {err}"));
+            }
+        }
+        if let Err(err) = std::fs::rename(&src_path, &dst_path) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not rename sound: {err}"));
+        }
+        active_id = track_id(&target_rel);
+        {
+            let mut scenes = state.scenes.lock().unwrap();
+            if let Err(err) = scenes.rename_track_id(&existing.id, &active_id) {
+                tracing::error!("updating scenes after rename: {err}");
+            }
+        }
+        {
+            let mut cfg = state.track_config.lock().unwrap();
+            if let Err(err) = cfg.rename_track_id(&existing.id, &active_id) {
+                tracing::error!("updating track config after rename: {err}");
+            }
+        }
+    }
+
+    if req.gain.is_some() || req.looping.is_some() || req.fade_in.is_some() {
+        let mut cfg = state.track_config.lock().unwrap();
+        let mut next = cfg
+            .config()
+            .settings
+            .get(&active_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(gain) = req.gain {
+            next.gain = gain;
+        }
+        if let Some(looping) = req.looping {
+            next.looping = looping;
+        }
+        if let Some(fade_in) = req.fade_in {
+            next.fade_in = fade_in;
+        }
+        if let Err(err) = cfg.set_settings(&active_id, next) {
+            tracing::error!("saving track settings: {err}");
+        }
+    }
+
+    let scan_state = state.clone();
+    let tracks = match tokio::task::spawn_blocking(move || {
+        let mut library = scan_state.library.write().unwrap();
+        library.scan()
+    })
+    .await
+    {
+        Ok(Ok(tracks)) => tracks,
+        _ => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not rescan library"),
+    };
+
+    let updated = tracks
+        .iter()
+        .find(|t| t.id == active_id)
+        .cloned()
+        .unwrap_or_else(|| Track {
+            id: active_id.clone(),
+            rel: target_rel.clone(),
+            ..existing.clone()
+        });
+    let scene_list = state.scenes.lock().unwrap().list().to_vec();
+    let config = state.track_config.lock().unwrap().config();
+
+    state.broadcast(None, &json!({ "type": "library", "payload": tracks }));
+    state.broadcast(None, &json!({ "type": "scenes", "payload": scene_list }));
+
+    (
+        StatusCode::OK,
+        Json(TrackEditResponse {
+            ok: true,
+            old_id: existing.id,
+            track: updated,
+            scenes: scene_list,
+            config,
+        }),
+    )
+        .into_response()
+}
+
+async fn api_delete_track(State(state): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    let existing = {
+        let library = state.library.read().unwrap();
+        match library.find(&id) {
+            Some(track) => track.clone(),
+            None => return json_error(StatusCode::NOT_FOUND, "Sound not found"),
+        }
+    };
+    let path = state.library_dir.join(existing.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if path.exists() {
+        if let Err(err) = std::fs::remove_file(&path) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not delete sound: {err}"));
+        }
+    }
+    {
+        let mut scenes = state.scenes.lock().unwrap();
+        if let Err(err) = scenes.remove_track_id(&existing.id) {
+            tracing::error!("removing deleted track from scenes: {err}");
+        }
+    }
+    {
+        let mut cfg = state.track_config.lock().unwrap();
+        if let Err(err) = cfg.remove_track(&existing.id) {
+            tracing::error!("removing deleted track from config: {err}");
+        }
+    }
+    let scan_state = state.clone();
+    let tracks = match tokio::task::spawn_blocking(move || {
+        let mut library = scan_state.library.write().unwrap();
+        library.scan()
+    })
+    .await
+    {
+        Ok(Ok(tracks)) => tracks,
+        _ => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not rescan library"),
+    };
+    let scene_list = state.scenes.lock().unwrap().list().to_vec();
+    let config = state.track_config.lock().unwrap().config();
+    state.broadcast(None, &json!({ "type": "library", "payload": tracks }));
+    state.broadcast(None, &json!({ "type": "scenes", "payload": scene_list }));
+
+    (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response()
 }
 
 fn mime_for(ext: &str) -> &'static str {

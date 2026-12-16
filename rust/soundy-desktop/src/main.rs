@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Soundy desktop - native Rust soundboard with an embedded server.
 //!
 //! No HTML, no WebView: the UI is drawn with egui, audio is decoded and played
@@ -7,6 +9,7 @@ mod app;
 mod audio;
 mod net;
 mod prefs;
+mod usb;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,7 +48,32 @@ struct Cli {
     smoke_timeout: u64,
 }
 
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console_for_cli() {
+    // When launched with CLI args (e.g. --headless or --help) from a terminal,
+    // re-attach so stdout/stderr remain visible; double-clicking opens no CMD.
+    if std::env::args_os().nth(1).is_none() {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: i32 = -11;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(nStdHandle: i32) -> isize;
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE) == 0 {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(debug_assertions))))]
+fn attach_parent_console_for_cli() {}
+
 fn main() {
+    attach_parent_console_for_cli();
     let cli = Cli::parse();
     let external = cli
         .server

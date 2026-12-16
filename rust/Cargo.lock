@@ -3278,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "soundy-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.2.17",
  "if-addrs",
@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "soundy-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "eframe",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "soundy-stress"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "soundyd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -1,0 +1,933 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0d10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Soundy Mixer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ffb454'/%3E%3Crect x='8' y='11' width='3.2' height='10' rx='1.5' fill='%23241607'/%3E%3Crect x='14.4' y='7' width='3.2' height='18' rx='1.5' fill='%23241607'/%3E%3Crect x='20.8' y='13' width='3.2' height='8' rx='1.5' fill='%23241607'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0b0d10;
+      --topbar: #0d1014;
+      --panel: #121519;
+      --panel2: #181c22;
+      --input-bg: #0d1014;
+      --btn-bg: #1a1f26;
+      --btn-hover: #222833;
+      --btn-active: #2a313d;
+      --line: #242b34;
+      --line2: #313a46;
+      --line-hover: #465262;
+      --text: #e9edf2;
+      --dim: #8a94a2;
+      --dim2: #5f6975;
+      --amber: #ffb454;
+      --amber-dark: #241607;
+      --amber-chip-bg: #20190f;
+      --amber-chip-border: #4a371f;
+      --red: #ff5566;
+      --red-soft: #ffb3bb;
+      --red-bg: #2a1519;
+      --red-border: #662e37;
+      --green: #5ee39a;
+      --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      overflow-x: hidden;
+      overscroll-behavior-y: contain;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .app {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      border-radius: 8px;
+      border: 1px solid var(--line2);
+      background: var(--btn-bg);
+      transition: background .12s, border-color .12s, transform .08s;
+    }
+    button:active { transform: scale(.98); }
+
+    /* ---- Top bar ---- */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--topbar);
+      min-width: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      flex: none;
+      display: block;
+    }
+    .brand-copy {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.05;
+      min-width: 0;
+    }
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: .02em;
+      color: var(--text);
+    }
+    .brand-sub {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: .08em;
+      color: var(--amber);
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .05em;
+      color: var(--dim);
+      flex: none;
+    }
+    .status-pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--dim2);
+    }
+    .status-pill.live { color: var(--green); }
+    .status-pill.live .dot { background: var(--green); }
+    .status-pill.wait { color: var(--amber); }
+    .status-pill.wait .dot { background: var(--amber); }
+    .status-pill.err { color: var(--red); }
+    .status-pill.err .dot { background: var(--red); }
+
+    /* ---- Panels ---- */
+    .panel {
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      padding: 13px 14px;
+      min-width: 0;
+    }
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-width: 0;
+    }
+    .eyebrow {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .05em;
+      color: var(--dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .readout {
+      font-size: 15px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--amber);
+      white-space: nowrap;
+      flex: none;
+    }
+    .readout.normal { color: var(--text); font-size: 14px; }
+
+    /* ---- Big Touch Fader (clamped thumb, never clips edges) ---- */
+    .fader-wrap {
+      margin-top: 8px;
+      width: 100%;
+    }
+    .fader {
+      position: relative;
+      width: 100%;
+      height: 52px;
+      touch-action: none;
+      cursor: pointer;
+      outline: none;
+      --p: 0.8;
+    }
+    .fader.master-fader { height: 54px; }
+    .fader-rail {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 22px;
+      transform: translateY(-50%);
+      border-radius: 11px;
+      background: var(--input-bg);
+      border: 1px solid var(--line);
+      overflow: hidden;
+    }
+    .fader-fill {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      border-radius: 11px;
+      background: var(--amber);
+      width: calc(var(--p) * (100% - 32px) + 16px);
+      transition: background .12s;
+    }
+    .track.muted .fader-fill {
+      background: var(--amber-chip-border);
+    }
+    .fader-unity {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      width: 2px;
+      background: var(--line2);
+      border-radius: 1px;
+      pointer-events: none;
+    }
+    .fader-thumb {
+      position: absolute;
+      top: 50%;
+      width: 32px;
+      height: 40px;
+      transform: translateY(-50%);
+      left: calc(var(--p) * (100% - 32px));
+      border-radius: 9px;
+      background: var(--btn-active);
+      border: 1.5px solid var(--line-hover);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      box-shadow: 0 2px 6px rgba(0,0,0,.35);
+    }
+    .fader-thumb::before,
+    .fader-thumb::after {
+      content: "";
+      width: 2px;
+      height: 14px;
+      border-radius: 1px;
+      background: var(--dim2);
+    }
+    .fader.dragging .fader-thumb,
+    .fader:focus-visible .fader-thumb {
+      background: var(--btn-hover);
+      border-color: var(--amber);
+    }
+
+    /* ---- Now playing summary ---- */
+    .summary-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: none;
+    }
+    .live-count {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--amber);
+      white-space: nowrap;
+    }
+    .btn-stop-all {
+      padding: 5px 10px;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--red-soft);
+      background: var(--red-bg);
+      border-color: var(--red-border);
+      min-height: 28px;
+    }
+    .summary-sub {
+      margin-top: 6px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--dim);
+      overflow-wrap: anywhere;
+    }
+
+    /* ---- Track grid & cards ---- */
+    .tracks {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+      min-width: 0;
+    }
+    @media (min-width: 680px) {
+      .tracks {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .track {
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--panel2);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .track.muted { border-color: var(--amber-chip-border); }
+    .track.stopping { opacity: .45; }
+
+    .track-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .track-name {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      flex: 1;
+    }
+    .scene-chip {
+      flex: none;
+      max-width: 42%;
+      padding: 3px 8px;
+      border-radius: 12px;
+      border: 1px solid var(--amber-chip-border);
+      background: var(--amber-chip-bg);
+      color: var(--amber);
+      font-size: 10px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .prog-rail {
+      width: 100%;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--input-bg);
+      overflow: hidden;
+    }
+    .prog-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 3px;
+      background: var(--amber);
+    }
+    .meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--dim);
+    }
+    .mode-badge {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--dim2);
+      flex: none;
+    }
+    .mode-badge.loop { color: var(--amber); }
+
+    .vol-head {
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .vol-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--dim);
+    }
+    .track-actions {
+      margin-top: 4px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .btn-mute,
+    .btn-stop {
+      min-height: 42px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-weight: 700;
+      border-radius: 8px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .btn-mute.on {
+      background: var(--amber);
+      border-color: var(--amber);
+      color: var(--amber-dark);
+    }
+    .btn-stop {
+      background: var(--red-bg);
+      border-color: var(--red-border);
+      color: var(--red-soft);
+    }
+
+    /* ---- Empty & Footer ---- */
+    .empty {
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      padding: 20px 16px;
+      text-align: center;
+    }
+    .empty[hidden], [hidden] { display: none !important; }
+    .empty-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .empty-body {
+      margin: 6px auto 0;
+      max-width: 380px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--dim);
+    }
+
+    .foot {
+      margin-top: 4px;
+      padding: 8px 4px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--dim2);
+    }
+    .apk-link {
+      color: var(--amber);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .apk-link:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#ffb454"/>
+          <rect x="8" y="11" width="3.2" height="10" rx="1.5" fill="#241607"/>
+          <rect x="14.4" y="7" width="3.2" height="18" rx="1.5" fill="#241607"/>
+          <rect x="20.8" y="13" width="3.2" height="8" rx="1.5" fill="#241607"/>
+        </svg>
+        <div class="brand-copy">
+          <span class="brand-title">SOUNDY</span>
+          <span class="brand-sub">WEB MIXER</span>
+        </div>
+      </div>
+      <div id="statusPill" class="status-pill wait">
+        <span class="dot"></span>
+        <span id="statusText">CONNECTING</span>
+      </div>
+    </header>
+
+    <section id="masterSection" class="panel" hidden>
+      <div class="row-between">
+        <span class="eyebrow">MASTER VOLUME</span>
+        <span id="masterVal" class="readout">80%</span>
+      </div>
+      <div id="masterFaderHost" class="fader-wrap"></div>
+    </section>
+
+    <section id="summarySection" class="panel" hidden>
+      <div class="row-between">
+        <span class="eyebrow">NOW PLAYING</span>
+        <div class="summary-right">
+          <span id="liveCount" class="live-count">0 live</span>
+          <button id="stopAllBtn" class="btn-stop-all" type="button" hidden>STOP ALL</button>
+        </div>
+      </div>
+      <div id="summarySub" class="summary-sub"></div>
+    </section>
+
+    <main id="tracks" class="tracks"></main>
+
+    <section id="empty" class="empty">
+      <p id="emptyTitle" class="empty-title">Waiting for Soundy desktop...</p>
+      <p id="emptyBody" class="empty-body">Keep Soundy running on your laptop on the same Wi-Fi (or USB tether). Live sounds will appear here with full-width volume faders.</p>
+    </section>
+
+    <footer class="foot">
+      <span>Soundy Mobile WebUI</span>
+      <a id="apkLink" class="apk-link" href="/soundy-mixer.apk" hidden>Download Android App (.apk)</a>
+    </footer>
+  </div>
+
+  <script>
+    (() => {
+      const MAX_GAIN = 1.5;
+      const $ = (id) => document.getElementById(id);
+      const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+
+      function fmtTime(sec) {
+        const s = Number(sec);
+        if (!Number.isFinite(s) || s <= 0) return '0:00';
+        if (s < 10 && Math.abs(s - Math.floor(s)) > 1e-4) return s.toFixed(1) + 's';
+        const whole = Math.floor(s);
+        return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+      }
+
+      function createFader({ min = 0, max = 1, value = 0.8, unity = null, extraClass = '', onInput }) {
+        const el = document.createElement('div');
+        el.className = 'fader' + (extraClass ? ' ' + extraClass : '');
+        el.setAttribute('role', 'slider');
+        el.setAttribute('tabindex', '0');
+        el.setAttribute('aria-valuemin', String(Math.round(min * 100)));
+        el.setAttribute('aria-valuemax', String(Math.round(max * 100)));
+
+        const rail = document.createElement('div');
+        rail.className = 'fader-rail';
+        const fill = document.createElement('div');
+        fill.className = 'fader-fill';
+        rail.appendChild(fill);
+        if (unity !== null && max > min) {
+          const uPct = clamp((unity - min) / (max - min), 0, 1);
+          const uMark = document.createElement('div');
+          uMark.className = 'fader-unity';
+          uMark.style.left = `calc(${uPct.toFixed(4)} * (100% - 32px) + 15px)`;
+          rail.appendChild(uMark);
+        }
+
+        const thumb = document.createElement('div');
+        thumb.className = 'fader-thumb';
+        el.append(rail, thumb);
+
+        let val = clamp(value, min, max);
+        let dragging = false;
+
+        function paint() {
+          const p = clamp((val - min) / (max - min), 0, 1);
+          el.style.setProperty('--p', p.toFixed(4));
+          el.setAttribute('aria-valuenow', String(Math.round(val * 100)));
+        }
+
+        function set(next, emit = false) {
+          val = clamp(next, min, max);
+          paint();
+          if (emit && onInput) onInput(val);
+        }
+
+        function fromEvent(ev) {
+          const rect = el.getBoundingClientRect();
+          const thumbW = 32;
+          const usable = Math.max(1, rect.width - thumbW);
+          const norm = clamp((ev.clientX - (rect.left + thumbW * 0.5)) / usable, 0, 1);
+          return min + norm * (max - min);
+        }
+
+        el.addEventListener('pointerdown', (ev) => {
+          ev.preventDefault();
+          dragging = true;
+          el.classList.add('dragging');
+          try { el.setPointerCapture(ev.pointerId); } catch {}
+          set(fromEvent(ev), true);
+        });
+        el.addEventListener('pointermove', (ev) => {
+          if (!dragging) return;
+          set(fromEvent(ev), true);
+        });
+        const stopDrag = (ev) => {
+          if (!dragging) return;
+          dragging = false;
+          el.classList.remove('dragging');
+          try { el.releasePointerCapture(ev.pointerId); } catch {}
+        };
+        el.addEventListener('pointerup', stopDrag);
+        el.addEventListener('pointercancel', stopDrag);
+        el.addEventListener('lostpointercapture', stopDrag);
+
+        el.addEventListener('keydown', (ev) => {
+          const step = ev.shiftKey ? 0.01 : 0.05;
+          if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') { set(val + step, true); ev.preventDefault(); }
+          else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') { set(val - step, true); ev.preventDefault(); }
+          else if (ev.key === 'Home') { set(min, true); ev.preventDefault(); }
+          else if (ev.key === 'End') { set(max, true); ev.preventDefault(); }
+        });
+
+        paint();
+        return { el, set, get dragging() { return dragging; } };
+      }
+
+      let ws = null;
+      let retry = 0;
+      let state = null;
+      let wakeLock = null;
+      const cards = new Map();
+      const runtime = new Map();
+
+      function send(payload) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'command', payload }));
+        }
+      }
+
+      function setStatus(kind, label) {
+        const pill = $('statusPill');
+        pill.className = 'status-pill ' + kind;
+        $('statusText').textContent = label;
+      }
+
+      let masterRaf = 0;
+      let masterPending = 0.8;
+      const masterFader = createFader({
+        min: 0,
+        max: 1,
+        value: 0.8,
+        extraClass: 'master-fader',
+        onInput: (val) => {
+          $('masterVal').textContent = `${Math.round(val * 100)}%`;
+          masterPending = val;
+          if (!masterRaf) {
+            masterRaf = requestAnimationFrame(() => {
+              masterRaf = 0;
+              send({ action: 'master', value: masterPending });
+            });
+          }
+        },
+      });
+      $('masterFaderHost').appendChild(masterFader.el);
+
+      $('stopAllBtn').addEventListener('click', () => {
+        if (!state || !state.tracks) return;
+        for (const t of state.tracks) {
+          send({ action: 'stop', iid: t.iid });
+        }
+      });
+
+      function createCard(track) {
+        const el = document.createElement('article');
+        el.className = 'track';
+
+        const head = document.createElement('div');
+        head.className = 'track-head';
+        const name = document.createElement('h2');
+        name.className = 'track-name';
+        const sceneChip = document.createElement('span');
+        sceneChip.className = 'scene-chip';
+        head.append(name, sceneChip);
+
+        const rail = document.createElement('div');
+        rail.className = 'prog-rail';
+        const bar = document.createElement('div');
+        bar.className = 'prog-fill';
+        rail.appendChild(bar);
+
+        const meta = document.createElement('div');
+        meta.className = 'meta-row';
+        const timeText = document.createElement('span');
+        const modeBadge = document.createElement('span');
+        modeBadge.className = 'mode-badge';
+        meta.append(timeText, modeBadge);
+
+        const volHead = document.createElement('div');
+        volHead.className = 'vol-head';
+        const volLbl = document.createElement('span');
+        volLbl.className = 'vol-label';
+        volLbl.textContent = 'VOLUME';
+        const pct = document.createElement('span');
+        pct.className = 'readout normal';
+        volHead.append(volLbl, pct);
+
+        const faderWrap = document.createElement('div');
+        faderWrap.className = 'fader-wrap';
+
+        const card = {
+          iid: track.iid,
+          el, name, sceneChip, bar, timeText, modeBadge, pct,
+          muted: !!track.muted,
+          pendingGain: null,
+          gainRaf: 0,
+          fader: null,
+          muteBtn: null,
+        };
+
+        const fader = createFader({
+          min: 0,
+          max: MAX_GAIN,
+          unity: 1.0,
+          value: clamp(track.gain ?? 1.0, 0, MAX_GAIN),
+          onInput: (val) => {
+            updatePct(card, val);
+            card.pendingGain = val;
+            if (!card.gainRaf) {
+              card.gainRaf = requestAnimationFrame(() => {
+                card.gainRaf = 0;
+                if (card.pendingGain !== null) {
+                  send({ action: 'gain', iid: track.iid, value: card.pendingGain });
+                  card.pendingGain = null;
+                }
+              });
+            }
+          },
+        });
+        card.fader = fader;
+        faderWrap.appendChild(fader.el);
+
+        const actions = document.createElement('div');
+        actions.className = 'track-actions';
+        const muteBtn = document.createElement('button');
+        muteBtn.type = 'button';
+        muteBtn.className = 'btn-mute';
+        muteBtn.addEventListener('click', () => {
+          card.muted = !card.muted;
+          applyMuteStyle(card);
+          send({ action: 'mute', iid: track.iid, value: card.muted });
+        });
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'btn-stop';
+        stopBtn.textContent = 'STOP';
+        stopBtn.addEventListener('click', () => {
+          card.el.classList.add('stopping');
+          send({ action: 'stop', iid: track.iid });
+        });
+        actions.append(muteBtn, stopBtn);
+        card.muteBtn = muteBtn;
+
+        el.append(head, rail, meta, volHead, faderWrap, actions);
+        return card;
+      }
+
+      function updatePct(card, val) {
+        const p = Math.round(val * 100);
+        card.pct.textContent = card.muted ? `MUTED (${p}%)` : `${p}%`;
+        card.pct.style.color = card.muted ? 'var(--amber)' : 'var(--text)';
+      }
+
+      function applyMuteStyle(card) {
+        card.el.classList.toggle('muted', card.muted);
+        card.muteBtn.classList.toggle('on', card.muted);
+        card.muteBtn.textContent = card.muted ? 'UNMUTE' : 'MUTE';
+      }
+
+      function paintEmpty() {
+        const hasState = !!state;
+        const count = hasState && Array.isArray(state.tracks) ? state.tracks.length : 0;
+        const showEmpty = !hasState || count === 0;
+        $('empty').hidden = !showEmpty;
+        if (!showEmpty) return;
+
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          $('emptyTitle').textContent = 'Reconnecting to laptop...';
+          $('emptyBody').textContent = 'Keep Soundy open on your laptop and stay on the same Wi-Fi or USB tether.';
+        } else if (!hasState) {
+          $('emptyTitle').textContent = 'Waiting for desktop soundboard...';
+          $('emptyBody').textContent = 'Soundy desktop will sync here automatically as soon as it connects.';
+        } else {
+          $('emptyTitle').textContent = 'Nothing playing.';
+          $('emptyBody').textContent = 'Trigger a sound on the laptop and it will appear here with its own big fader.';
+        }
+      }
+
+      function renderState(payload) {
+        state = payload;
+        const now = performance.now();
+
+        if (!payload) {
+          $('masterSection').hidden = true;
+          $('summarySection').hidden = true;
+          runtime.clear();
+          for (const card of cards.values()) card.el.remove();
+          cards.clear();
+          setStatus(ws && ws.readyState === WebSocket.OPEN ? 'wait' : 'err',
+            ws && ws.readyState === WebSocket.OPEN ? 'WAITING' : 'OFFLINE');
+          paintEmpty();
+          return;
+        }
+
+        $('masterSection').hidden = false;
+        $('summarySection').hidden = false;
+        setStatus('live', 'LIVE');
+
+        if (!masterFader.dragging) {
+          const m = clamp(payload.master ?? 0.8, 0, 1);
+          masterFader.set(m, false);
+          $('masterVal').textContent = `${Math.round(m * 100)}%`;
+        }
+
+        const tracks = payload.tracks || [];
+        $('liveCount').textContent = `${tracks.length} live`;
+        $('stopAllBtn').hidden = tracks.length === 0;
+
+        const nextLabel = payload.nextScene
+          ? `NEXT: ${payload.nextScene.label}`
+          : (payload.scene && payload.scene.total ? 'END OF SCENES' : 'NO SCENES');
+        const sceneLabel = payload.scene ? payload.scene.label : 'All sounds';
+        const libCount = payload.libraryCount ?? 0;
+        $('summarySub').textContent = `Scene: ${sceneLabel}  •  ${nextLabel}  •  ${libCount} sounds`;
+
+        runtime.clear();
+        const seen = new Set();
+        const wrap = $('tracks');
+
+        for (const t of tracks) {
+          seen.add(t.iid);
+          runtime.set(t.iid, {
+            pos: Number(t.pos) || 0,
+            at: now,
+            duration: Number(t.duration) || 0,
+            loop: !!t.loop,
+          });
+          let card = cards.get(t.iid);
+          if (!card) {
+            card = createCard(t);
+            cards.set(t.iid, card);
+            wrap.appendChild(card.el);
+          }
+          card.name.textContent = t.name || 'Untitled';
+          card.sceneChip.textContent = t.scene || 'Library';
+          card.muted = !!t.muted;
+          card.el.classList.remove('stopping');
+          applyMuteStyle(card);
+          const gain = clamp(t.gain ?? 1.0, 0, MAX_GAIN);
+          if (!card.fader.dragging) {
+            card.fader.set(gain, false);
+            updatePct(card, gain);
+          } else {
+            updatePct(card, card.pendingGain ?? gain);
+          }
+        }
+
+        for (const [iid, card] of cards) {
+          if (!seen.has(iid)) {
+            card.el.remove();
+            cards.delete(iid);
+          }
+        }
+        paintEmpty();
+      }
+
+      setInterval(() => {
+        const now = performance.now();
+        for (const [iid, card] of cards) {
+          const rt = runtime.get(iid);
+          if (!rt) continue;
+          let pos = rt.pos + (now - rt.at) / 1000;
+          if (rt.loop && rt.duration > 0) pos %= rt.duration;
+          if (rt.duration > 0) pos = Math.min(pos, rt.duration);
+          card.timeText.textContent = `${fmtTime(pos)} / ${fmtTime(rt.duration)}`;
+          card.bar.style.width = rt.duration > 0 ? `${Math.min(100, (pos / rt.duration) * 100)}%` : '0%';
+          card.modeBadge.textContent = rt.loop ? 'LOOP' : 'ONE-SHOT';
+          card.modeBadge.className = 'mode-badge' + (rt.loop ? ' loop' : '');
+        }
+      }, 100);
+
+      function connect() {
+        setStatus('wait', 'CONNECTING');
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        let sock;
+        try {
+          sock = new WebSocket(`${proto}://${location.host}/ws?role=mixer`);
+        } catch {
+          setTimeout(connect, 1500);
+          return;
+        }
+        ws = sock;
+        sock.onopen = () => {
+          retry = 0;
+          setStatus(state ? 'live' : 'wait', state ? 'LIVE' : 'WAITING');
+          paintEmpty();
+          requestWakeLock();
+        };
+        sock.onclose = () => {
+          if (ws !== sock) return;
+          ws = null;
+          renderState(null);
+          setStatus('err', 'RETRYING');
+          paintEmpty();
+          setTimeout(connect, Math.min(4000, 700 + retry++ * 600));
+        };
+        sock.onerror = () => sock.close();
+        sock.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'state') renderState(msg.payload);
+          } catch {}
+        };
+      }
+
+      async function requestWakeLock() {
+        try {
+          if ('wakeLock' in navigator && !wakeLock) {
+            wakeLock = await navigator.wakeLock.request('screen');
+            wakeLock.addEventListener('release', () => { wakeLock = null; });
+          }
+        } catch {}
+      }
+
+      fetch('/api/info')
+        .then((r) => r.ok ? r.json() : null)
+        .then((info) => {
+          if (info && info.apk && info.apk.url) {
+            $('apkLink').href = info.apk.url;
+            $('apkLink').hidden = false;
+          }
+        })
+        .catch(() => {});
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          requestWakeLock();
+          if (!ws || ws.readyState !== WebSocket.OPEN) connect();
+        }
+      });
+
+      connect();
+    })();
+  </script>
+</body>
+</html>

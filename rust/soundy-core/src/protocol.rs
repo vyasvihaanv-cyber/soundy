@@ -81,6 +81,36 @@ pub struct ImportResponse {
     pub skipped: usize,
 }
 
+/// Request body for `POST /api/tracks/{id}/edit`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackEditRequest {
+    pub name: Option<String>,
+    pub folder: Option<String>,
+    pub gain: Option<f32>,
+    pub looping: Option<bool>,
+    pub fade_in: Option<f32>,
+}
+
+/// Response body for `POST /api/tracks/{id}/edit`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackEditResponse {
+    pub ok: bool,
+    pub old_id: String,
+    pub track: Track,
+    pub scenes: Vec<Scene>,
+    pub config: crate::TrackConfig,
+}
+
+/// One usable local IPv4 address for pairing / USB tethering.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AddressInfo {
+    pub name: String,
+    pub ip: String,
+    pub url: String,
+}
+
 /// Commands the phone mixer sends to the desktop.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "action", rename_all = "lowercase")]

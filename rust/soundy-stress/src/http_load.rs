@@ -287,7 +287,7 @@ const OP_CATEGORIES: [&str; 10] = [
     "REST GET audio Range mid",
     "REST GET audio Range suffix",
     "REST GET audio Range 416",
-    "REST GET / (404 JSON, no HTML)",
+    "REST GET /mixer WebUI & 404 JSON",
 ];
 
 async fn do_op(
@@ -451,22 +451,38 @@ async fn do_op(
             Ok(())
         }
         _ => {
-            let path = if iter % 2 == 0 { "/" } else { "/api/does-not-exist" };
-            let (status, headers, body) =
-                http_call(client, "GET", &format!("{}{}", target.base, path), &[], None).await?;
-            if status != 404 {
-                return Err(format!("{path} -> status {status}, want 404"));
+            if iter % 2 == 0 {
+                let (status, headers, body) =
+                    http_call(client, "GET", &format!("{}/mixer", target.base), &[], None).await?;
+                if status != 200 {
+                    return Err(format!("/mixer -> status {status}, want 200"));
+                }
+                let ct = headers.get("content-type").map(String::as_str).unwrap_or("");
+                if !ct.starts_with("text/html") {
+                    return Err(format!("/mixer -> content-type {ct:?}, want text/html"));
+                }
+                if !looks_like_html(&body) {
+                    return Err("/mixer body does not look like HTML".to_string());
+                }
+                Ok(())
+            } else {
+                let path = "/api/does-not-exist";
+                let (status, headers, body) =
+                    http_call(client, "GET", &format!("{}{}", target.base, path), &[], None).await?;
+                if status != 404 {
+                    return Err(format!("{path} -> status {status}, want 404"));
+                }
+                require_json(&headers)?;
+                if looks_like_html(&body) {
+                    return Err(format!("{path} served HTML: {}", snippet(&body)));
+                }
+                let value: Value = serde_json::from_slice(&body)
+                    .map_err(|err| format!("{path}: bad error JSON: {err}"))?;
+                if value.get("error").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    return Err(format!("{path}: error message missing"));
+                }
+                Ok(())
             }
-            require_json(&headers)?;
-            if looks_like_html(&body) {
-                return Err(format!("{path} served HTML: {}", snippet(&body)));
-            }
-            let value: Value =
-                serde_json::from_slice(&body).map_err(|err| format!("{path}: bad error JSON: {err}"))?;
-            if value.get("error").and_then(Value::as_str).unwrap_or("").is_empty() {
-                return Err(format!("{path}: error message missing"));
-            }
-            Ok(())
         }
     }
 }
@@ -564,10 +580,27 @@ pub async fn consistency_checks(
         ),
     );
 
-    // Nothing may serve HTML.
+    // / and /mixer serve the phone browser WebUI; unknown routes return 404 JSON.
+    let mut webui_ok = true;
+    let mut webui_detail = String::new();
+    for path in ["/", "/mixer", "/mixer/"] {
+        let (status, headers, body) = http_call(client, "GET", &format!("{}{path}", target.base), &[], None).await?;
+        let ct = headers.get("content-type").cloned().unwrap_or_default();
+        let text = String::from_utf8_lossy(&body);
+        if status != 200 || !ct.starts_with("text/html") || !text.contains("Soundy Mixer") {
+            webui_ok = false;
+            webui_detail.push_str(&format!("{path}: status={status} ct={ct:?}; "));
+        }
+    }
+    checks.check(
+        "WebUI served at / and /mixer",
+        webui_ok,
+        if webui_ok { "/, /mixer, /mixer/ -> 200 text/html".to_string() } else { webui_detail },
+    );
+
     let mut html_ok = true;
     let mut html_detail = String::new();
-    for path in ["/", "/mixer", "/index.html", "/api/unknown", "/api/"] {
+    for path in ["/unknown", "/index.html", "/api/unknown", "/api/"] {
         let (status, headers, body) = http_call(client, "GET", &format!("{}{path}", target.base), &[], None).await?;
         let content_type = headers.get("content-type").cloned().unwrap_or_default();
         let is_json = content_type.starts_with("application/json");
@@ -585,9 +618,9 @@ pub async fn consistency_checks(
         }
     }
     checks.check(
-        "no HTML: unknown routes return 404 JSON",
+        "unknown routes return 404 JSON (not HTML)",
         html_ok,
-        if html_ok { "/, /mixer, /index.html, /api/unknown, /api/".to_string() } else { html_detail },
+        if html_ok { "/unknown, /index.html, /api/unknown, /api/".to_string() } else { html_detail },
     );
 
     // Pairing endpoint.

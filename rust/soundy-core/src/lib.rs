@@ -10,17 +10,21 @@ pub mod import;
 pub mod library;
 pub mod protocol;
 pub mod scenes;
+pub mod theme;
 pub mod track;
+pub mod track_config;
 
 pub use discovery::{
-    address_for, build_reply, is_probe, lan_address, DiscoveryReply, DISCOVERY_APP,
-    DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
+    address_for, all_lan_addresses, build_reply, is_probe, lan_address, DiscoveryReply,
+    DISCOVERY_APP, DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
 };
 pub use import::{import_zip, sanitize_scene_name, MAX_IMPORT_BYTES};
 pub use library::{scan_library, Library};
 pub use protocol::*;
-pub use scenes::{clean_name, clean_tracks, ImportedScene, SceneStore};
+pub use scenes::{clean_name, clean_tracks, valid_track_id, ImportedScene, SceneStore};
+pub use theme::format_time_secs;
 pub use track::{is_audio_path, natural_cmp, track_id};
+pub use track_config::{build_target_rel, TrackConfig, TrackConfigStore, TrackDefaults};
 
 use std::fmt;
 

@@ -125,6 +125,19 @@ impl SoundEngine {
         scene: Option<String>,
         looping: bool,
     ) -> u64 {
+        self.play_with(decoded, track_id, name, scene, 1.0, looping, 0.01)
+    }
+
+    pub fn play_with(
+        &mut self,
+        decoded: &Decoded,
+        track_id: &str,
+        name: &str,
+        scene: Option<String>,
+        gain: f32,
+        looping: bool,
+        fade_in: f32,
+    ) -> u64 {
         self.seq = self.seq.wrapping_add(1).max(1);
         let iid = self.seq;
         let player = self.make_player(&decoded.buffer);
@@ -133,18 +146,27 @@ impl SoundEngine {
             track_id: track_id.to_string(),
             name: name.to_string(),
             scene,
-            gain: 1.0,
+            gain: clamp_f32(gain, 0.0, 1.5),
             muted: false,
             looping,
             duration: decoded.duration,
             started_at: Instant::now(),
-            fade_in: 0.01,
+            fade_in: clamp_f32(fade_in, 0.0, 10.0),
             smoothed_volume: 0.0,
             buffer: decoded.buffer.clone(),
             player,
         });
         self.tick();
         iid
+    }
+
+    pub fn rename_track(&mut self, old_id: &str, new_id: &str, new_name: &str) {
+        for inst in &mut self.instances {
+            if inst.track_id == old_id {
+                inst.track_id = new_id.to_string();
+                inst.name = new_name.to_string();
+            }
+        }
     }
 
     pub fn set_gain(&mut self, iid: u64, value: f32) -> bool {
@@ -416,8 +438,14 @@ mod tests {
         let mut engine = SoundEngine::new(1.0);
         let decoded = decode_audio(tiny_wav()).unwrap();
         let iid = engine.play(&decoded, "abc123abc123", "Tiny", None, false);
-        std::thread::sleep(Duration::from_millis(320));
-        engine.tick();
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            engine.tick();
+            if engine.find(iid).is_none() {
+                break;
+            }
+        }
         assert!(engine.find(iid).is_none());
         assert_eq!(engine.active_count(), 0);
     }

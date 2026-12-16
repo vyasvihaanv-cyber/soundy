@@ -131,7 +131,7 @@ fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
 }
 
 #[tokio::test]
-async fn serves_library_ranges_pairing_and_no_html() {
+async fn serves_library_ranges_pairing_and_webui() {
     let base = temp_base("basic");
     let lib = base.join("lib");
     fs::create_dir_all(lib.join("Drums")).unwrap();
@@ -149,7 +149,16 @@ async fn serves_library_ranges_pairing_and_no_html() {
     assert_eq!(info_json["discovery"], serde_json::Value::Null);
     assert_eq!(info_json["apk"], serde_json::Value::Null);
 
-    for path in ["/", "/mixer", "/index.html", "/api/unknown"] {
+    for path in ["/", "/mixer", "/mixer/"] {
+        let response = get(port, path).await;
+        assert_eq!(response.status, 200, "{path}");
+        let ct = response.headers.get("content-type").map(String::as_str).unwrap_or("");
+        assert!(ct.starts_with("text/html"), "{path} content-type={ct}");
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("Soundy Mixer"), "{path} must serve mixer WebUI");
+    }
+
+    for path in ["/unknown", "/index.html", "/api/unknown"] {
         let response = get(port, path).await;
         assert_eq!(response.status, 404, "{path}");
         assert!(
@@ -643,6 +652,76 @@ async fn udp_discovery_answers_probes_with_lan_url() {
         assert_eq!(reply["version"], "9.9.9-test");
         assert!(reply["url"].as_str().unwrap().ends_with(&format!(":{}/mixer", info.port)));
     }
+
+    handle.shutdown().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
+    let base = temp_base("trackedit");
+    let lib = base.join("lib");
+    fs::create_dir_all(lib.join("Doors")).unwrap();
+    let wav_bytes = wav(1);
+    fs::write(lib.join("Doors/Creak.wav"), &wav_bytes).unwrap();
+    fs::write(lib.join("Bell.wav"), &wav_bytes).unwrap();
+
+    let handle = start_server(config_for(&lib, 0)).await.unwrap();
+    let port = handle.info().port;
+
+    let creak_id = track_id("Doors/Creak.wav");
+    let bell_id = track_id("Bell.wav");
+    let scene_put = json(
+        "PUT",
+        port,
+        "/api/scenes",
+        &serde_json::json!({
+            "scenes": [{ "id": "scene1", "name": "Act 1", "tracks": [creak_id, bell_id] }]
+        }),
+    )
+    .await;
+    assert_eq!(scene_put.status, 200);
+
+    let order_put = json(
+        "PUT",
+        port,
+        "/api/tracks/order",
+        &serde_json::json!({ "order": [bell_id, creak_id] }),
+    )
+    .await;
+    assert_eq!(order_put.status, 200);
+
+    let edit_res = json(
+        "POST",
+        port,
+        &format!("/api/tracks/{creak_id}/edit"),
+        &serde_json::json!({
+            "name": "Heavy Creak",
+            "folder": "Act 1/SFX",
+            "gain": 0.65,
+            "looping": true,
+            "fadeIn": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(edit_res.status, 200);
+    let edit_json = edit_res.json();
+    let new_id = track_id("Act 1/SFX/Heavy Creak.wav");
+    assert_eq!(edit_json["track"]["id"], new_id);
+    assert_eq!(edit_json["track"]["name"], "Heavy Creak");
+    assert_eq!(edit_json["track"]["folder"], "Act 1/SFX");
+    assert!(lib.join("Act 1/SFX/Heavy Creak.wav").is_file());
+    assert!(!lib.join("Doors/Creak.wav").exists());
+    assert_eq!(edit_json["scenes"][0]["tracks"], serde_json::json!([new_id, bell_id]));
+    assert_eq!(edit_json["config"]["order"], serde_json::json!([bell_id, new_id]));
+    assert_eq!(edit_json["config"]["settings"][&new_id]["looping"], true);
+
+    let del_res = send(port, "DELETE", &format!("/api/tracks/{new_id}"), &[], &[]).await;
+    assert_eq!(del_res.status, 200);
+    assert!(!lib.join("Act 1/SFX/Heavy Creak.wav").exists());
+    let lib_after = get(port, "/api/library").await.json();
+    assert_eq!(lib_after["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(lib_after["scenes"][0]["tracks"], serde_json::json!([bell_id]));
 
     handle.shutdown().await;
     let _ = fs::remove_dir_all(&base);

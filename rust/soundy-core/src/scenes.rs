@@ -48,7 +48,7 @@ pub fn clean_tracks(value: Option<&Value>) -> Vec<String> {
     out
 }
 
-fn valid_track_id(id: &str) -> bool {
+pub fn valid_track_id(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
@@ -182,6 +182,53 @@ impl SceneStore {
             self.save()?;
         }
         Ok(results)
+    }
+
+    /// Replaces `old_id` with `new_id` in every scene while preserving order.
+    pub fn rename_track_id(&mut self, old_id: &str, new_id: &str) -> Result<bool> {
+        if old_id == new_id || !valid_track_id(new_id) {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for scene in &mut self.scenes {
+            if !scene.tracks.iter().any(|id| id == old_id) {
+                continue;
+            }
+            changed = true;
+            let mut next = Vec::with_capacity(scene.tracks.len());
+            let mut seen = HashSet::new();
+            for id in &scene.tracks {
+                let mapped = if id == old_id {
+                    new_id.to_string()
+                } else {
+                    id.clone()
+                };
+                if seen.insert(mapped.clone()) {
+                    next.push(mapped);
+                }
+            }
+            scene.tracks = next;
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    /// Removes `track_id` from every scene.
+    pub fn remove_track_id(&mut self, track_id: &str) -> Result<bool> {
+        let mut changed = false;
+        for scene in &mut self.scenes {
+            let before = scene.tracks.len();
+            scene.tracks.retain(|id| id != track_id);
+            if scene.tracks.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     fn fresh_scene_id(&self) -> String {
