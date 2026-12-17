@@ -3,6 +3,216 @@
 
 pub type Rgb = [u8; 3];
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreset {
+    #[default]
+    AmberStage,
+    CyanStudio,
+    EmeraldCue,
+    VioletPulse,
+    CrimsonLive,
+    HighContrastStage,
+    DaylightStage,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 7] = [
+        ThemePreset::AmberStage,
+        ThemePreset::CyanStudio,
+        ThemePreset::EmeraldCue,
+        ThemePreset::VioletPulse,
+        ThemePreset::CrimsonLive,
+        ThemePreset::HighContrastStage,
+        ThemePreset::DaylightStage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::AmberStage => "Amber Stage (Classic)",
+            ThemePreset::CyanStudio => "Cyan Studio",
+            ThemePreset::EmeraldCue => "Emerald Cue",
+            ThemePreset::VioletPulse => "Violet Pulse",
+            ThemePreset::CrimsonLive => "Crimson Live",
+            ThemePreset::HighContrastStage => "High-Contrast Stage",
+            ThemePreset::DaylightStage => "Daylight Stage (Light)",
+        }
+    }
+
+    pub fn default_accent(self) -> Rgb {
+        match self {
+            ThemePreset::AmberStage => AMBER,
+            ThemePreset::CyanStudio => [0x38, 0xbd, 0xf8],
+            ThemePreset::EmeraldCue => [0x34, 0xd3, 0x99],
+            ThemePreset::VioletPulse => [0xa7, 0x8b, 0xfa],
+            ThemePreset::CrimsonLive => [0xf4, 0x3f, 0x5e],
+            ThemePreset::HighContrastStage => [0xff, 0xd6, 0x0a],
+            ThemePreset::DaylightStage => [0xd9, 0x77, 0x06],
+        }
+    }
+
+    pub fn default_bg(self) -> Rgb {
+        match self {
+            ThemePreset::HighContrastStage => [0x04, 0x04, 0x06],
+            ThemePreset::DaylightStage => [0xf1, 0xf4, 0xf8],
+            _ => BG,
+        }
+    }
+
+    pub fn default_panel(self) -> Rgb {
+        match self {
+            ThemePreset::HighContrastStage => [0x0b, 0x0c, 0x10],
+            ThemePreset::DaylightStage => [0xff, 0xff, 0xff],
+            _ => PANEL,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_accent: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_bg: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_panel: Option<Rgb>,
+}
+
+impl ThemeConfig {
+    pub fn resolve(&self) -> ThemePalette {
+        ThemePalette::from_config(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub is_light: bool,
+    pub bg: Rgb,
+    pub topbar: Rgb,
+    pub panel: Rgb,
+    pub panel2: Rgb,
+    pub input_bg: Rgb,
+    pub btn_bg: Rgb,
+    pub btn_hover: Rgb,
+    pub btn_active: Rgb,
+    pub line: Rgb,
+    pub line2: Rgb,
+    pub line_hover: Rgb,
+    pub text: Rgb,
+    pub dim: Rgb,
+    pub dim2: Rgb,
+    pub accent: Rgb,
+    pub accent_hover: Rgb,
+    pub accent_down: Rgb,
+    pub accent_dark: Rgb,
+    pub accent_sub: Rgb,
+    pub accent_chip_bg: Rgb,
+    pub accent_chip_border: Rgb,
+    pub accent_row_bg: Rgb,
+    pub accent_row_border: Rgb,
+    pub accent_playing_bg: Rgb,
+    pub accent_playing_press: Rgb,
+    pub accent_selection: Rgb,
+}
+
+pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round().clamp(0.0, 255.0) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round().clamp(0.0, 255.0) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn luma(c: Rgb) -> f32 {
+    0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
+}
+
+impl ThemePalette {
+    pub fn from_config(cfg: &ThemeConfig) -> Self {
+        let accent = cfg.custom_accent.unwrap_or_else(|| cfg.preset.default_accent());
+        let bg = cfg.custom_bg.unwrap_or_else(|| cfg.preset.default_bg());
+        let panel = cfg.custom_panel.unwrap_or_else(|| cfg.preset.default_panel());
+        let is_light = luma(panel) > 135.0;
+
+        let (topbar, panel2, input_bg, btn_bg, btn_hover, btn_active, line, line2, line_hover, text, dim, dim2) =
+            if is_light {
+                (
+                    mix_rgb(panel, [0xe2, 0xe8, 0xf0], 0.35),
+                    mix_rgb(panel, [0xe8, 0xed, 0xf3], 0.55),
+                    mix_rgb(bg, [0xe2, 0xe8, 0xf0], 0.45),
+                    mix_rgb(panel, [0xdc, 0xe3, 0xec], 0.65),
+                    mix_rgb(panel, [0xcf, 0xd8, 0xe4], 0.78),
+                    mix_rgb(panel, [0xc2, 0xcc, 0xda], 0.85),
+                    mix_rgb(panel, [0x94, 0xa3, 0xb8], 0.36),
+                    mix_rgb(panel, [0x64, 0x74, 0x8b], 0.42),
+                    mix_rgb(panel, [0x47, 0x55, 0x69], 0.55),
+                    [0x0f, 0x17, 0x2a],
+                    [0x47, 0x55, 0x69],
+                    [0x64, 0x74, 0x8b],
+                )
+            } else {
+                let hc = cfg.preset == ThemePreset::HighContrastStage && cfg.custom_panel.is_none();
+                let contrast_white = [0xff, 0xff, 0xff];
+                (
+                    mix_rgb(bg, panel, 0.45),
+                    mix_rgb(panel, contrast_white, if hc { 0.08 } else { 0.04 }),
+                    mix_rgb(bg, panel, 0.25),
+                    mix_rgb(panel, contrast_white, 0.07),
+                    mix_rgb(panel, contrast_white, 0.13),
+                    mix_rgb(panel, contrast_white, 0.18),
+                    if hc { mix_rgb(panel, accent, 0.35) } else { mix_rgb(panel, contrast_white, 0.10) },
+                    if hc { mix_rgb(panel, accent, 0.55) } else { mix_rgb(panel, contrast_white, 0.17) },
+                    mix_rgb(panel, contrast_white, 0.27),
+                    [0xee, 0xf2, 0xf7],
+                    if hc { [0xb8, 0xc2, 0xd0] } else { [0x8e, 0x98, 0xa6] },
+                    [0x63, 0x6d, 0x7a],
+                )
+            };
+
+        let accent_hover = mix_rgb(accent, [0xff, 0xff, 0xff], if is_light { 0.15 } else { 0.22 });
+        let accent_down = mix_rgb(accent, [0x00, 0x00, 0x00], 0.12);
+        let accent_dark = if luma(accent) > 138.0 {
+            mix_rgb(accent, [0x08, 0x0a, 0x0e], 0.86)
+        } else {
+            [0xff, 0xff, 0xff]
+        };
+        let accent_sub = mix_rgb(accent_dark, accent, 0.24);
+
+        Self {
+            is_light,
+            bg,
+            topbar,
+            panel,
+            panel2,
+            input_bg,
+            btn_bg,
+            btn_hover,
+            btn_active,
+            line,
+            line2,
+            line_hover,
+            text,
+            dim,
+            dim2,
+            accent,
+            accent_hover,
+            accent_down,
+            accent_dark,
+            accent_sub,
+            accent_chip_bg: mix_rgb(panel, accent, 0.10),
+            accent_chip_border: mix_rgb(panel, accent, 0.32),
+            accent_row_bg: mix_rgb(panel, accent, 0.11),
+            accent_row_border: mix_rgb(panel, accent, 0.45),
+            accent_playing_bg: mix_rgb(panel, accent, 0.18),
+            accent_playing_press: mix_rgb(panel, accent, 0.24),
+            accent_selection: mix_rgb(panel, accent, 0.32),
+        }
+    }
+}
+
 pub const BG: Rgb = [0x0b, 0x0d, 0x10];
 pub const TOPBAR: Rgb = [0x0d, 0x10, 0x14];
 pub const PANEL: Rgb = [0x12, 0x15, 0x19];
@@ -64,4 +274,41 @@ pub fn format_time_secs(seconds: f32) -> String {
     }
     let whole = seconds.floor() as u64;
     format!("{}:{:02}", whole / 60, whole % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_distinct_palettes_for_presets_and_custom_colors() {
+        let dark = ThemePalette::from_config(&ThemeConfig::default());
+        assert!(!dark.is_light);
+        assert_eq!(dark.accent, AMBER);
+
+        let cyan = ThemePalette::from_config(&ThemeConfig {
+            preset: ThemePreset::CyanStudio,
+            ..Default::default()
+        });
+        assert!(!cyan.is_light);
+        assert_eq!(cyan.accent, [0x38, 0xbd, 0xf8]);
+        assert_ne!(cyan.accent_playing_bg, dark.accent_playing_bg);
+
+        let light = ThemePalette::from_config(&ThemeConfig {
+            preset: ThemePreset::DaylightStage,
+            ..Default::default()
+        });
+        assert!(light.is_light);
+        assert_ne!(light.text, dark.text);
+
+        let custom = ThemePalette::from_config(&ThemeConfig {
+            preset: ThemePreset::AmberStage,
+            custom_accent: Some([0x12, 0x34, 0x56]),
+            custom_bg: Some([0x05, 0x05, 0x05]),
+            custom_panel: Some([0x11, 0x11, 0x14]),
+        });
+        assert_eq!(custom.accent, [0x12, 0x34, 0x56]);
+        assert_eq!(custom.bg, [0x05, 0x05, 0x05]);
+        assert_eq!(custom.panel, [0x11, 0x11, 0x14]);
+    }
 }

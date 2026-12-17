@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+﻿use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,9 @@ use eframe::egui::{
 use soundy_core::bt_proto::BtDeviceInfo;
 use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
-    is_newer_version, theme, DesktopState, InfoResponse, MixerCommand, MixerPermission, Scene,
-    Track, TrackConfig, TrackState, UpdateCheck,
+    is_newer_version, theme, DesktopState, InfoResponse, MixerCommand, MixerPermission,
+    PadCategory, Scene, ThemeConfig, ThemePalette, ThemePreset, Track, TrackConfig, TrackState,
+    UpdateCheck,
 };
 
 use crate::net::{fmt_time, spawn_net, ConnStatus, NetEvent, NetHandle, USB_TUNNEL_URL};
@@ -20,27 +21,102 @@ const fn c32(rgb: theme::Rgb) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-const BG: Color32 = c32(theme::BG);
-const TOPBAR: Color32 = c32(theme::TOPBAR);
-const PANEL: Color32 = c32(theme::PANEL);
-const PANEL2: Color32 = c32(theme::PANEL2);
-const INPUT_BG: Color32 = c32(theme::INPUT_BG);
-const BTN_BG: Color32 = c32(theme::BTN_BG);
-const BTN_HOVER: Color32 = c32(theme::BTN_HOVER);
-const BTN_ACTIVE: Color32 = c32(theme::BTN_ACTIVE);
-const LINE: Color32 = c32(theme::LINE);
-const LINE2: Color32 = c32(theme::LINE2);
-const LINE_HOVER: Color32 = c32(theme::LINE_HOVER);
-const TEXT: Color32 = c32(theme::TEXT);
-const DIM: Color32 = c32(theme::DIM);
-const DIM2: Color32 = c32(theme::DIM2);
-const AMBER: Color32 = c32(theme::AMBER);
-const AMBER_HOVER: Color32 = c32(theme::AMBER_HOVER);
-const AMBER_DARK: Color32 = c32(theme::AMBER_DARK);
-const AMBER_SUB: Color32 = c32(theme::AMBER_SUB);
-const AMBER_CHIP_BG: Color32 = c32(theme::AMBER_CHIP_BG);
-const AMBER_CHIP_BORDER: Color32 = c32(theme::AMBER_CHIP_BORDER);
-const AMBER_PLAYING_BG: Color32 = c32(theme::AMBER_PLAYING_BG);
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct UiPalette {
+    bg: Color32,
+    topbar: Color32,
+    panel: Color32,
+    panel2: Color32,
+    input_bg: Color32,
+    btn_bg: Color32,
+    btn_hover: Color32,
+    btn_active: Color32,
+    line: Color32,
+    line2: Color32,
+    line_hover: Color32,
+    text: Color32,
+    dim: Color32,
+    dim2: Color32,
+    amber: Color32,
+    amber_hover: Color32,
+    amber_dark: Color32,
+    amber_sub: Color32,
+    amber_chip_bg: Color32,
+    amber_chip_border: Color32,
+    amber_playing_bg: Color32,
+    accent_selection: Color32,
+    is_light: bool,
+}
+
+impl UiPalette {
+    const DEFAULT: Self = Self {
+        bg: c32(theme::BG),
+        topbar: c32(theme::TOPBAR),
+        panel: c32(theme::PANEL),
+        panel2: c32(theme::PANEL2),
+        input_bg: c32(theme::INPUT_BG),
+        btn_bg: c32(theme::BTN_BG),
+        btn_hover: c32(theme::BTN_HOVER),
+        btn_active: c32(theme::BTN_ACTIVE),
+        line: c32(theme::LINE),
+        line2: c32(theme::LINE2),
+        line_hover: c32(theme::LINE_HOVER),
+        text: c32(theme::TEXT),
+        dim: c32(theme::DIM),
+        dim2: c32(theme::DIM2),
+        amber: c32(theme::AMBER),
+        amber_hover: c32(theme::AMBER_HOVER),
+        amber_dark: c32(theme::AMBER_DARK),
+        amber_sub: c32(theme::AMBER_SUB),
+        amber_chip_bg: c32(theme::AMBER_CHIP_BG),
+        amber_chip_border: c32(theme::AMBER_CHIP_BORDER),
+        amber_playing_bg: c32(theme::AMBER_PLAYING_BG),
+        accent_selection: c32(theme::AMBER_SELECTION),
+        is_light: false,
+    };
+
+    fn from_theme(p: &ThemePalette) -> Self {
+        Self {
+            bg: c32(p.bg),
+            topbar: c32(p.topbar),
+            panel: c32(p.panel),
+            panel2: c32(p.panel2),
+            input_bg: c32(p.input_bg),
+            btn_bg: c32(p.btn_bg),
+            btn_hover: c32(p.btn_hover),
+            btn_active: c32(p.btn_active),
+            line: c32(p.line),
+            line2: c32(p.line2),
+            line_hover: c32(p.line_hover),
+            text: c32(p.text),
+            dim: c32(p.dim),
+            dim2: c32(p.dim2),
+            amber: c32(p.accent),
+            amber_hover: c32(p.accent_hover),
+            amber_dark: c32(p.accent_dark),
+            amber_sub: c32(p.accent_sub),
+            amber_chip_bg: c32(p.accent_chip_bg),
+            amber_chip_border: c32(p.accent_chip_border),
+            amber_playing_bg: c32(p.accent_playing_bg),
+            accent_selection: c32(p.accent_selection),
+            is_light: p.is_light,
+        }
+    }
+}
+
+std::thread_local! {
+    static UI_PAL: std::cell::Cell<UiPalette> = const { std::cell::Cell::new(UiPalette::DEFAULT) };
+}
+
+fn pal() -> UiPalette {
+    UI_PAL.with(|cell| cell.get())
+}
+
+fn set_ui_palette(theme_pal: &ThemePalette) {
+    let next = UiPalette::from_theme(theme_pal);
+    UI_PAL.with(|cell| cell.set(next));
+}
 const RED: Color32 = c32(theme::RED);
 const RED_SOFT: Color32 = c32(theme::RED_SOFT);
 const RED_BG_DEEP: Color32 = c32(theme::RED_BG_DEEP);
@@ -97,6 +173,10 @@ pub struct MixerApp {
     bt_scanning: bool,
     bt_devices: Vec<BtDeviceInfo>,
     bt_error: Option<String>,
+    theme_sync_laptop: bool,
+    local_theme: ThemeConfig,
+    applied_theme: Option<ThemeConfig>,
+    theme_open: bool,
 }
 
 impl MixerApp {
@@ -142,6 +222,10 @@ impl MixerApp {
             bt_scanning: false,
             bt_devices: Vec::new(),
             bt_error: None,
+            theme_sync_laptop: true,
+            local_theme: ThemeConfig::default(),
+            applied_theme: None,
+            theme_open: false,
         }
     }
 
@@ -261,7 +345,7 @@ impl MixerApp {
                         Ok(InstallOutcome::PromptLaunched) => {
                             self.update_error = None;
                             self.toast = Some((
-                                "Installer opened — confirm Update on your phone.".into(),
+                                "Installer opened â€” confirm Update on your phone.".into(),
                                 Instant::now(),
                             ));
                         }
@@ -356,16 +440,16 @@ impl MixerApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let (dot, label) = match &self.status {
             ConnStatus::Connected(_) => (GREEN, "LIVE"),
-            ConnStatus::Connecting(_) => (AMBER, "CONNECTING"),
-            ConnStatus::Looking => (AMBER, "SCANNING"),
-            ConnStatus::PinRequired => (AMBER, "PIN NEEDED"),
-            ConnStatus::Disconnected => (DIM, "OFFLINE"),
+            ConnStatus::Connecting(_) => (pal().amber, "CONNECTING"),
+            ConnStatus::Looking => (pal().amber, "SCANNING"),
+            ConnStatus::PinRequired => (pal().amber, "PIN NEEDED"),
+            ConnStatus::Disconnected => (pal().dim, "OFFLINE"),
             ConnStatus::Error(_) => (RED, "RETRYING"),
         };
 
         Frame::new()
-            .fill(TOPBAR)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().topbar)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -375,14 +459,17 @@ impl MixerApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add(Label::new(
-                            RichText::new("SOUNDY").strong().size(16.0).color(TEXT),
+                            RichText::new("SOUNDY").strong().size(16.0).color(pal().text),
                         ));
                         ui.add(Label::new(
-                            RichText::new("MIXER").size(9.5).strong().color(AMBER),
+                            RichText::new("MIXER").size(9.5).strong().color(pal().amber),
                         ));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         status_pill(ui, dot, label);
+                        if ui.add(small_button("Theme")).clicked() {
+                            self.theme_open = true;
+                        }
                     });
                 });
             });
@@ -393,8 +480,8 @@ impl MixerApp {
         let expanded = !is_connected || self.conn_expanded;
 
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -426,7 +513,7 @@ impl MixerApp {
                                             self.mixers
                                         ))
                                         .size(11.5)
-                                        .color(DIM),
+                                        .color(pal().dim),
                                     )
                                     .truncate(),
                                 );
@@ -436,7 +523,7 @@ impl MixerApp {
                                         RichText::new("LAPTOP CONNECTION")
                                             .size(10.5)
                                             .strong()
-                                            .color(DIM),
+                                            .color(pal().dim),
                                     )
                                     .truncate(),
                                 );
@@ -502,8 +589,8 @@ impl MixerApp {
                 if self.bt_open {
                     ui.add_space(8.0);
                     Frame::new()
-                        .fill(PANEL2)
-                        .stroke(Stroke::new(1.0, LINE2))
+                        .fill(pal().panel2)
+                        .stroke(Stroke::new(1.0, pal().line2))
                         .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
@@ -513,7 +600,7 @@ impl MixerApp {
                                     RichText::new("PAIRED BLUETOOTH LAPTOPS")
                                         .size(10.5)
                                         .strong()
-                                        .color(AMBER),
+                                        .color(pal().amber),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.add(small_button("Hide")).clicked() {
@@ -534,7 +621,7 @@ impl MixerApp {
                             });
                             if let Some(err) = &self.bt_error {
                                 ui.add_space(4.0);
-                                ui.add(Label::new(RichText::new(err).size(11.0).color(AMBER)).wrap());
+                                ui.add(Label::new(RichText::new(err).size(11.0).color(pal().amber)).wrap());
                             }
                             if !self.bt_devices.is_empty() {
                                 ui.add_space(6.0);
@@ -588,7 +675,7 @@ impl MixerApp {
                 let detail_color = if matches!(self.status, ConnStatus::Error(_)) {
                     RED_SOFT
                 } else {
-                    DIM
+                    pal().dim
                 };
                 ui.add(Label::new(RichText::new(detail).size(11.5).color(detail_color)).wrap());
                 if let Some(note) = &self.midi_status.note {
@@ -597,7 +684,7 @@ impl MixerApp {
                         Label::new(
                             RichText::new(format!("USB tip: {note}"))
                                 .size(10.5)
-                                .color(DIM2),
+                                .color(pal().dim2),
                         )
                         .wrap(),
                     );
@@ -652,6 +739,9 @@ impl MixerApp {
                     if ui.add(small_button("USB MIDI Guide")).clicked() {
                         self.midi_guide_open = true;
                     }
+                    if ui.add(small_button("Theme")).clicked() {
+                        self.theme_open = true;
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -678,7 +768,7 @@ impl MixerApp {
                             ui.label(
                                 RichText::new(format!("App v{}", env!("CARGO_PKG_VERSION")))
                                     .size(10.5)
-                                    .color(DIM2),
+                                    .color(pal().dim2),
                             );
                         });
                     });
@@ -724,8 +814,8 @@ impl MixerApp {
             .or_else(|| laptop_update.as_ref().map(|(v, _)| v.clone()));
 
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().amber_chip_border))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -747,7 +837,7 @@ impl MixerApp {
                                 "APP UPDATE".to_string()
                             };
                             ui.add(
-                                Label::new(RichText::new(headline).size(11.0).strong().color(AMBER))
+                                Label::new(RichText::new(headline).size(11.0).strong().color(pal().amber))
                                     .truncate(),
                             );
                         });
@@ -767,17 +857,17 @@ impl MixerApp {
                         Sense::hover(),
                     );
                     let painter = ui.painter();
-                    painter.rect_filled(bar, CornerRadius::same(4), INPUT_BG);
+                    painter.rect_filled(bar, CornerRadius::same(4), pal().input_bg);
                     if ratio > 0.0 {
                         let mut fill = bar;
                         fill.set_width((bar.width() * ratio).max(4.0));
-                        painter.rect_filled(fill, CornerRadius::same(4), AMBER);
+                        painter.rect_filled(fill, CornerRadius::same(4), pal().amber);
                     }
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format_progress_label(done, total))
                             .size(11.0)
-                            .color(DIM),
+                            .color(pal().dim),
                     );
                 } else {
                     if let Some(err) = &self.update_error {
@@ -830,8 +920,8 @@ impl MixerApp {
         let can_trig = self.can_trigger();
 
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -842,9 +932,9 @@ impl MixerApp {
                             RichText::new(format!("NEXT: {}", shorten(&next_name, 14)))
                                 .size(12.0)
                                 .strong()
-                                .color(AMBER_DARK),
+                                .color(pal().amber_dark),
                         )
-                        .fill(AMBER)
+                        .fill(pal().amber)
                         .stroke(Stroke::NONE)
                         .min_size(Vec2::new(0.0, 36.0));
                         if ui.add_enabled(can_trig, next_btn).clicked() {
@@ -860,14 +950,14 @@ impl MixerApp {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.add(Label::new(
-                                    RichText::new("ACTIVE SCENE").size(9.5).strong().color(DIM2),
+                                    RichText::new("ACTIVE SCENE").size(9.5).strong().color(pal().dim2),
                                 ));
                                 ui.add(
                                     Label::new(
                                         RichText::new(&state.scene.label)
                                             .size(13.5)
                                             .strong()
-                                            .color(TEXT),
+                                            .color(pal().text),
                                     )
                                     .truncate(),
                                 );
@@ -888,10 +978,10 @@ impl MixerApp {
                 RichText::new(format!("Mixer ({live_count})"))
                     .size(13.0)
                     .strong()
-                    .color(if mixer_active { AMBER_DARK } else { TEXT }),
+                    .color(if mixer_active { pal().amber_dark } else { pal().text }),
             )
-            .fill(if mixer_active { AMBER } else { BTN_BG })
-            .stroke(Stroke::new(1.0, if mixer_active { AMBER } else { LINE2 }))
+            .fill(if mixer_active { pal().amber } else { pal().btn_bg })
+            .stroke(Stroke::new(1.0, if mixer_active { pal().amber } else { pal().line2 }))
             .min_size(Vec2::new(tab_w, 38.0));
             if ui.add(mixer_btn).clicked() {
                 self.tab = PhoneTab::Mixer;
@@ -902,10 +992,10 @@ impl MixerApp {
                 RichText::new(format!("Pads & Scenes ({})", self.library.len()))
                     .size(13.0)
                     .strong()
-                    .color(if pads_active { AMBER_DARK } else { TEXT }),
+                    .color(if pads_active { pal().amber_dark } else { pal().text }),
             )
-            .fill(if pads_active { AMBER } else { BTN_BG })
-            .stroke(Stroke::new(1.0, if pads_active { AMBER } else { LINE2 }))
+            .fill(if pads_active { pal().amber } else { pal().btn_bg })
+            .stroke(Stroke::new(1.0, if pads_active { pal().amber } else { pal().line2 }))
             .min_size(Vec2::new(tab_w, 38.0));
             if ui.add(pads_btn).clicked() {
                 self.tab = PhoneTab::Pads;
@@ -917,10 +1007,10 @@ impl MixerApp {
     fn master_panel(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
         let can_mix = self.can_mix();
         Frame::new()
-            .fill(PANEL)
+            .fill(pal().panel)
             .stroke(Stroke::new(
                 1.0,
-                if state.master_muted { AMBER_CHIP_BORDER } else { LINE },
+                if state.master_muted { pal().amber_chip_border } else { pal().line },
             ))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(14))
@@ -930,13 +1020,13 @@ impl MixerApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let m_btn = if state.master_muted {
-                            Button::new(RichText::new("UNMUTE").size(11.0).strong().color(AMBER_DARK))
-                                .fill(AMBER)
+                            Button::new(RichText::new("UNMUTE").size(11.0).strong().color(pal().amber_dark))
+                                .fill(pal().amber)
                                 .stroke(Stroke::NONE)
                         } else {
-                            Button::new(RichText::new("MUTE").size(11.0).strong().color(TEXT))
-                                .fill(BTN_BG)
-                                .stroke(Stroke::new(1.0, LINE2))
+                            Button::new(RichText::new("MUTE").size(11.0).strong().color(pal().text))
+                                .fill(pal().btn_bg)
+                                .stroke(Stroke::new(1.0, pal().line2))
                         }
                         .min_size(Vec2::new(70.0, 30.0));
                         if ui.add_enabled(can_mix, m_btn).clicked() {
@@ -964,7 +1054,7 @@ impl MixerApp {
                             })
                             .size(15.5)
                             .strong()
-                            .color(AMBER),
+                            .color(pal().amber),
                         );
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
@@ -972,7 +1062,7 @@ impl MixerApp {
                                     RichText::new("MASTER VOLUME")
                                         .size(11.5)
                                         .strong()
-                                        .color(DIM),
+                                        .color(pal().dim),
                                 )
                                 .truncate(),
                             );
@@ -981,9 +1071,9 @@ impl MixerApp {
                 });
                 ui.add_space(6.0);
                 let accent = if state.master_muted {
-                    AMBER_CHIP_BORDER
+                    pal().amber_chip_border
                 } else {
-                    AMBER
+                    pal().amber
                 };
                 ui.add_enabled_ui(can_mix, |ui| {
                     let resp = big_fader(ui, &mut master, 0.0..=1.0, None, accent, 54.0);
@@ -1009,10 +1099,10 @@ impl MixerApp {
         let pos = self.interpolated_pos(track);
         let can_mix = self.can_mix();
         Frame::new()
-            .fill(PANEL2)
+            .fill(pal().panel2)
             .stroke(Stroke::new(
                 1.0,
-                if track.muted { AMBER_CHIP_BORDER } else { LINE },
+                if track.muted { pal().amber_chip_border } else { pal().line },
             ))
             .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
             .inner_margin(Margin::same(12))
@@ -1030,7 +1120,7 @@ impl MixerApp {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new(&track.name).size(15.0).strong().color(TEXT),
+                                    RichText::new(&track.name).size(15.0).strong().color(pal().text),
                                 )
                                 .truncate(),
                             );
@@ -1044,7 +1134,7 @@ impl MixerApp {
                         RichText::new(format!("Starts in {:.1}s...", track.pending_delay))
                             .size(12.0)
                             .strong()
-                            .color(AMBER),
+                            .color(pal().amber),
                     );
                 } else {
                     let ratio = if track.duration > 0.0 {
@@ -1085,18 +1175,18 @@ impl MixerApp {
                         Vec2::new(bar_hit.width(), 8.0),
                     );
                     let painter = ui.painter();
-                    painter.rect_filled(bar, CornerRadius::same(4), INPUT_BG);
+                    painter.rect_filled(bar, CornerRadius::same(4), pal().input_bg);
                     if ratio > 0.0 {
                         let mut fill = bar;
                         fill.set_width((bar.width() * ratio).max(4.0));
-                        painter.rect_filled(fill, CornerRadius::same(4), AMBER);
+                        painter.rect_filled(fill, CornerRadius::same(4), pal().amber);
                     }
                     if track.duration > 0.0 {
                         let kx = bar.left() + bar.width() * ratio;
                         painter.circle_filled(
                             egui::pos2(kx.clamp(bar.left() + 6.0, bar.right() - 6.0), bar.center().y),
                             6.5,
-                            if bar_resp.dragged() { AMBER_HOVER } else { TEXT },
+                            if bar_resp.dragged() { pal().amber_hover } else { pal().text },
                         );
                     }
                     ui.add_space(3.0);
@@ -1108,13 +1198,13 @@ impl MixerApp {
                     ui,
                     RichText::new(format!("{} / {}", fmt_time(pos), fmt_time(track.duration)))
                         .size(11.0)
-                        .color(DIM),
+                        .color(pal().dim),
                     |ui| {
                         ui.label(
                             RichText::new(if track.looping { "LOOP" } else { "ONE-SHOT" })
                                 .size(10.5)
                                 .strong()
-                                .color(if track.looping { AMBER } else { DIM2 }),
+                                .color(if track.looping { pal().amber } else { pal().dim2 }),
                         );
                     },
                 );
@@ -1123,7 +1213,7 @@ impl MixerApp {
                 let mut gain = track.gain.clamp(0.0, theme::TRACK_GAIN_MAX);
                 split_header_row(
                     ui,
-                    RichText::new("VOLUME").size(10.5).strong().color(DIM),
+                    RichText::new("VOLUME").size(10.5).strong().color(pal().dim),
                     |ui| {
                         let pct_text = if track.muted {
                             format!("MUTED ({}%)", (gain * 100.0).round() as i32)
@@ -1134,12 +1224,12 @@ impl MixerApp {
                             RichText::new(pct_text)
                                 .size(14.0)
                                 .strong()
-                                .color(if track.muted { AMBER } else { TEXT }),
+                                .color(if track.muted { pal().amber } else { pal().text }),
                         );
                     },
                 );
                 ui.add_space(6.0);
-                let slider_fill = if track.muted { AMBER_CHIP_BORDER } else { AMBER };
+                let slider_fill = if track.muted { pal().amber_chip_border } else { pal().amber };
                 ui.add_enabled_ui(can_mix, |ui| {
                     let slider = big_fader(
                         ui,
@@ -1168,13 +1258,13 @@ impl MixerApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = btn_gap;
                     let mute_btn = if track.muted {
-                        Button::new(RichText::new("UNMUTE").size(11.0).strong().color(AMBER_DARK))
-                            .fill(AMBER)
+                        Button::new(RichText::new("UNMUTE").size(11.0).strong().color(pal().amber_dark))
+                            .fill(pal().amber)
                             .stroke(Stroke::NONE)
                     } else {
-                        Button::new(RichText::new("MUTE").size(11.0).strong().color(TEXT))
-                            .fill(BTN_BG)
-                            .stroke(Stroke::new(1.0, LINE2))
+                        Button::new(RichText::new("MUTE").size(11.0).strong().color(pal().text))
+                            .fill(pal().btn_bg)
+                            .stroke(Stroke::new(1.0, pal().line2))
                     }
                     .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, mute_btn).clicked() {
@@ -1193,12 +1283,12 @@ impl MixerApp {
                         RichText::new(if track.looping { "LOOP" } else { "1-SHOT" })
                             .size(11.0)
                             .strong()
-                            .color(if track.looping { AMBER } else { TEXT }),
+                            .color(if track.looping { pal().amber } else { pal().text }),
                     )
-                    .fill(if track.looping { AMBER_CHIP_BG } else { BTN_BG })
+                    .fill(if track.looping { pal().amber_chip_bg } else { pal().btn_bg })
                     .stroke(Stroke::new(
                         1.0,
-                        if track.looping { AMBER_CHIP_BORDER } else { LINE2 },
+                        if track.looping { pal().amber_chip_border } else { pal().line2 },
                     ))
                     .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, loop_btn).clicked() {
@@ -1214,9 +1304,9 @@ impl MixerApp {
                         }
                     }
 
-                    let fade_btn = Button::new(RichText::new("FADE OUT").size(10.5).strong().color(AMBER))
-                        .fill(AMBER_CHIP_BG)
-                        .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+                    let fade_btn = Button::new(RichText::new("FADE OUT").size(10.5).strong().color(pal().amber))
+                        .fill(pal().amber_chip_bg)
+                        .stroke(Stroke::new(1.0, pal().amber_chip_border))
                         .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, fade_btn).clicked() {
                         self.send(MixerCommand::FadeOut {
@@ -1248,8 +1338,8 @@ impl MixerApp {
 
         // Scene pills bar.
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -1260,7 +1350,7 @@ impl MixerApp {
                             self.net.refresh_library();
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(RichText::new("SCENES").size(10.5).strong().color(DIM));
+                            ui.label(RichText::new("SCENES").size(10.5).strong().color(pal().dim));
                         });
                     });
                 });
@@ -1274,10 +1364,10 @@ impl MixerApp {
                                 RichText::new("All sounds")
                                     .size(12.0)
                                     .strong()
-                                    .color(if all_active { AMBER_DARK } else { TEXT }),
+                                    .color(if all_active { pal().amber_dark } else { pal().text }),
                             )
-                            .fill(if all_active { AMBER } else { BTN_BG })
-                            .stroke(Stroke::new(1.0, if all_active { AMBER } else { LINE2 }))
+                            .fill(if all_active { pal().amber } else { pal().btn_bg })
+                            .stroke(Stroke::new(1.0, if all_active { pal().amber } else { pal().line2 }))
                             .min_size(Vec2::new(0.0, 34.0));
                             if ui.add_enabled(can_trig, all_btn).clicked() {
                                 self.send(MixerCommand::SelectScene { scene_id: None });
@@ -1289,10 +1379,10 @@ impl MixerApp {
                                     RichText::new(&scene.name)
                                         .size(12.0)
                                         .strong()
-                                        .color(if selected { AMBER_DARK } else { TEXT }),
+                                        .color(if selected { pal().amber_dark } else { pal().text }),
                                 )
-                                .fill(if selected { AMBER } else { BTN_BG })
-                                .stroke(Stroke::new(1.0, if selected { AMBER } else { LINE2 }))
+                                .fill(if selected { pal().amber } else { pal().btn_bg })
+                                .stroke(Stroke::new(1.0, if selected { pal().amber } else { pal().line2 }))
                                 .min_size(Vec2::new(0.0, 34.0));
                                 if ui.add_enabled(can_trig, btn).clicked() {
                                     self.send(MixerCommand::SelectScene {
@@ -1369,8 +1459,27 @@ impl MixerApp {
             .show(ui, |ui| {
                 for (i, track) in filtered.iter().enumerate() {
                     let is_playing = playing_ids.contains(track.id.as_str());
-                    let fill = if is_playing { AMBER_PLAYING_BG } else { PANEL2 };
-                    let border = if is_playing { AMBER } else { LINE };
+                    let defaults = self.track_config.settings.get(&track.id);
+                    let custom_rgb = defaults.and_then(|d| d.color);
+                    let category = defaults.map(|d| d.category).unwrap_or(PadCategory::Default);
+                    let custom_c32 = custom_rgb.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
+                    let fill = if is_playing {
+                        pal().amber_playing_bg
+                    } else if let Some(rgb) = custom_rgb {
+                        let [pr, pg, pb] = theme::mix_rgb(
+                            [pal().panel2.r(), pal().panel2.g(), pal().panel2.b()],
+                            rgb,
+                            0.14,
+                        );
+                        Color32::from_rgb(pr, pg, pb)
+                    } else {
+                        pal().panel2
+                    };
+                    let border = if is_playing {
+                        pal().amber
+                    } else {
+                        custom_c32.unwrap_or(pal().line)
+                    };
                     let (rect, resp) = ui.allocate_exact_size(
                         Vec2::new(pad_w, 72.0),
                         if can_trig { Sense::click() } else { Sense::hover() },
@@ -1380,10 +1489,17 @@ impl MixerApp {
                     painter.rect_stroke(
                         rect,
                         CornerRadius::same(theme::RADIUS_ROW),
-                        Stroke::new(if is_playing { 1.5 } else { 1.0 }, border),
+                        Stroke::new(if is_playing || custom_c32.is_some() { 1.5 } else { 1.0 }, border),
                         StrokeKind::Inside,
                     );
-                    let inner = rect.shrink(10.0);
+                    if let Some(accent_bar) = custom_c32 {
+                        let stripe = egui::Rect::from_min_max(
+                            rect.min + Vec2::new(1.5, 4.0),
+                            egui::pos2(rect.left() + 5.5, rect.bottom() - 4.0),
+                        );
+                        painter.rect_filled(stripe, CornerRadius::same(2), accent_bar);
+                    }
+                    let inner = rect.shrink2(Vec2::new(12.0, 9.0));
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(inner)
@@ -1395,19 +1511,25 @@ impl MixerApp {
                             RichText::new(&track.name)
                                 .size(13.5)
                                 .strong()
-                                .color(TEXT),
+                                .color(pal().text),
                         )
                         .truncate(),
                     );
+                    let folder_text = if track.folder.is_empty() {
+                        "Library"
+                    } else {
+                        track.folder.as_str()
+                    };
+                    let sub_text = if category != PadCategory::Default {
+                        format!("[{}] {}", category.short_tag(), folder_text)
+                    } else {
+                        folder_text.to_string()
+                    };
                     child.add(
                         Label::new(
-                            RichText::new(if track.folder.is_empty() {
-                                "Library"
-                            } else {
-                                track.folder.as_str()
-                            })
-                            .size(10.0)
-                            .color(DIM2),
+                            RichText::new(sub_text)
+                                .size(10.0)
+                                .color(custom_c32.unwrap_or(pal().dim2)),
                         )
                         .truncate(),
                     );
@@ -1417,7 +1539,7 @@ impl MixerApp {
                             egui::Align2::LEFT_BOTTOM,
                             "PLAYING (tap to stop)",
                             egui::FontId::proportional(9.5),
-                            AMBER,
+                            pal().amber,
                         );
                     }
                     if resp.clicked() {
@@ -1440,6 +1562,146 @@ impl MixerApp {
             }
         }
     }
+    fn android_theme_modal(&mut self, ctx: &egui::Context) {
+        if !self.theme_open {
+            return;
+        }
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("android_theme_modal")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 36.0).clamp(240.0, 440.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("THEMES & COLORS")
+                        .size(14.0)
+                        .strong()
+                        .color(pal().amber),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.theme_sync_laptop,
+                    "Sync with Laptop Desktop Theme",
+                )
+                .changed()
+            {
+                self.applied_theme = None;
+            }
+            if self.theme_sync_laptop {
+                if let Some(desktop_theme) = self.state.as_ref().and_then(|s| s.theme.as_ref()) {
+                    ui.label(
+                        RichText::new(format!("Synced: {}", desktop_theme.preset.label()))
+                            .size(11.0)
+                            .color(pal().dim),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Waiting for laptop theme (using local fallback).")
+                            .size(11.0)
+                            .color(pal().dim),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!self.theme_sync_laptop, |ui| {
+                ui.label(
+                    RichText::new("Phone Theme Override")
+                        .size(11.5)
+                        .strong()
+                        .color(pal().text),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for preset in ThemePreset::ALL {
+                        let active = self.local_theme.preset == preset;
+                        let [r, g, b] = preset.default_accent();
+                        let stroke = if active {
+                            Stroke::new(1.5, pal().amber)
+                        } else {
+                            Stroke::new(1.0, Color32::from_rgb(r, g, b))
+                        };
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(preset.label()).size(11.5).color(pal().text),
+                                )
+                                .fill(if active { pal().amber_chip_bg } else { pal().btn_bg })
+                                .stroke(stroke)
+                                .min_size(Vec2::new(0.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            self.local_theme.preset = preset;
+                            self.applied_theme = None;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let mut use_accent = self.local_theme.custom_accent.is_some();
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut use_accent, "Custom Accent").changed() {
+                        self.local_theme.custom_accent = if use_accent {
+                            Some(self.local_theme.preset.default_accent())
+                        } else {
+                            None
+                        };
+                        self.applied_theme = None;
+                    }
+                    let mut rgb = self
+                        .local_theme
+                        .custom_accent
+                        .unwrap_or_else(|| self.local_theme.preset.default_accent());
+                    ui.add_enabled_ui(use_accent, |ui| {
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            self.local_theme.custom_accent = Some(rgb);
+                            self.applied_theme = None;
+                        }
+                    });
+                });
+                let mut use_bg = self.local_theme.custom_bg.is_some();
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut use_bg, "Custom Background").changed() {
+                        self.local_theme.custom_bg = if use_bg {
+                            Some(self.local_theme.preset.default_bg())
+                        } else {
+                            None
+                        };
+                        self.applied_theme = None;
+                    }
+                    let mut rgb = self
+                        .local_theme
+                        .custom_bg
+                        .unwrap_or_else(|| self.local_theme.preset.default_bg());
+                    ui.add_enabled_ui(use_bg, |ui| {
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            self.local_theme.custom_bg = Some(rgb);
+                            self.applied_theme = None;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                if ui.add(small_button("Reset Custom Colors")).clicked() {
+                    self.local_theme.custom_accent = None;
+                    self.local_theme.custom_bg = None;
+                    self.local_theme.custom_panel = None;
+                    self.applied_theme = None;
+                }
+            });
+            ui.add_space(8.0);
+            if ui.add(primary_button("Done")).clicked() {
+                close = true;
+            }
+        });
+        if close || modal.should_close() {
+            self.theme_open = false;
+        }
+    }
+
     fn mobile_midi_guide_modal(&mut self, ctx: &egui::Context) {
         if !self.midi_guide_open {
             return;
@@ -1451,7 +1713,7 @@ impl MixerApp {
                 RichText::new("PHONE USB MIDI GUIDE")
                     .size(13.0)
                     .strong()
-                    .color(AMBER),
+                    .color(pal().amber),
             );
             ui.add_space(6.0);
             let tips = [
@@ -1461,7 +1723,7 @@ impl MixerApp {
                 "4. Built-in default MIDI map: CC 7 = Master, CC 16-23 = Live Faders, Notes 0-63 = Active Scene Pads, Note 126 = Next Scene, Note 127 = Panic.",
             ];
             for t in tips {
-                ui.add(Label::new(RichText::new(t).size(11.5).color(TEXT)).wrap());
+                ui.add(Label::new(RichText::new(t).size(11.5).color(pal().text)).wrap());
                 ui.add_space(4.0);
             }
             ui.add_space(6.0);
@@ -1476,8 +1738,8 @@ impl MixerApp {
 
     fn mixer_tab_contents(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -1506,7 +1768,7 @@ impl MixerApp {
                             RichText::new(format!("{track_count} live"))
                                 .size(11.0)
                                 .strong()
-                                .color(AMBER),
+                                .color(pal().amber),
                         );
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
@@ -1514,7 +1776,7 @@ impl MixerApp {
                                     RichText::new("NOW PLAYING")
                                         .size(11.0)
                                         .strong()
-                                        .color(DIM),
+                                        .color(pal().dim),
                                 )
                                 .truncate(),
                             );
@@ -1547,6 +1809,19 @@ impl eframe::App for MixerApp {
         let ctx = ui.ctx().clone();
         self.drain();
 
+        let desired_theme = if self.theme_sync_laptop {
+            self.state
+                .as_ref()
+                .and_then(|s| s.theme.clone())
+                .unwrap_or_else(|| self.local_theme.clone())
+        } else {
+            self.local_theme.clone()
+        };
+        if self.applied_theme.as_ref() != Some(&desired_theme) {
+            self.applied_theme = Some(desired_theme.clone());
+            apply_theme_config(&ctx, &desired_theme);
+        }
+
         if let Some(state) = self.state.clone() {
             let (vol_up, vol_down) = ctx.input(|i| {
                 (
@@ -1576,9 +1851,10 @@ impl eframe::App for MixerApp {
         }
 
         self.mobile_midi_guide_modal(&ctx);
+        self.android_theme_modal(&ctx);
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 18)))
+            .frame(Frame::new().fill(pal().bg).inner_margin(Margin::symmetric(12, 18)))
             .show(ui, |ui| {
                 let landscape = ui.available_width() >= 680.0;
                 ScrollArea::vertical()
@@ -1675,7 +1951,7 @@ fn vu_meter_bar(ui: &mut egui::Ui, width: f32, height: f32, peak: f32, clipping:
     let w = width.max(40.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(3), INPUT_BG);
+    painter.rect_filled(rect, CornerRadius::same(3), pal().input_bg);
     let norm = (peak / 1.1).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(3.0);
@@ -1683,7 +1959,7 @@ fn vu_meter_bar(ui: &mut egui::Ui, width: f32, height: f32, peak: f32, clipping:
         let col = if clipping || peak >= 0.96 {
             RED
         } else if peak >= 0.72 {
-            AMBER
+            pal().amber
         } else {
             GREEN
         };
@@ -1728,11 +2004,11 @@ fn big_fader(
         egui::Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
     let painter = ui.painter().with_clip_rect(rect);
 
-    painter.rect_filled(track_rect, CornerRadius::same(11), INPUT_BG);
+    painter.rect_filled(track_rect, CornerRadius::same(11), pal().input_bg);
     painter.rect_stroke(
         track_rect,
         CornerRadius::same(11),
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, pal().line),
         StrokeKind::Inside,
     );
 
@@ -1744,7 +2020,7 @@ fn big_fader(
                 egui::pos2(ux, track_rect.top() + 3.0),
                 egui::pos2(ux, track_rect.bottom() - 3.0),
             ],
-            Stroke::new(1.5, LINE2),
+            Stroke::new(1.5, pal().line2),
         );
     }
 
@@ -1765,14 +2041,14 @@ fn big_fader(
     painter.rect_filled(
         thumb_rect,
         CornerRadius::same(9),
-        if active { BTN_HOVER } else { BTN_ACTIVE },
+        if active { pal().btn_hover } else { pal().btn_active },
     );
     painter.rect_stroke(
         thumb_rect,
         CornerRadius::same(9),
         Stroke::new(
             if active { 1.8 } else { 1.2 },
-            if active { AMBER } else { LINE_HOVER },
+            if active { pal().amber } else { pal().line_hover },
         ),
         StrokeKind::Inside,
     );
@@ -1785,7 +2061,7 @@ fn big_fader(
                 egui::pos2(grip_x + offset, grip_top),
                 egui::pos2(grip_x + offset, grip_bot),
             ],
-            Stroke::new(1.2, DIM2),
+            Stroke::new(1.2, pal().dim2),
         );
     }
 
@@ -1805,16 +2081,16 @@ fn split_header_row(ui: &mut egui::Ui, left: RichText, right: impl FnOnce(&mut e
 
 fn empty_box(ui: &mut egui::Ui, title: &str, body: &str) {
     Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(pal().panel)
+        .stroke(Stroke::new(1.0, pal().line))
         .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.add(Label::new(RichText::new(title).size(15.0).strong().color(TEXT)).wrap());
+                ui.add(Label::new(RichText::new(title).size(15.0).strong().color(pal().text)).wrap());
                 ui.add_space(6.0);
-                ui.add(Label::new(RichText::new(body).size(12.0).color(DIM)).wrap());
+                ui.add(Label::new(RichText::new(body).size(12.0).color(pal().dim)).wrap());
             });
         });
 }
@@ -1822,7 +2098,7 @@ fn empty_box(ui: &mut egui::Ui, title: &str, body: &str) {
 fn brand_logo(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), AMBER);
+    painter.rect_filled(rect, CornerRadius::same(8), pal().amber);
     let bars = [
         (7.0, 10.0, 3.0, 8.0),
         (12.5, 6.0, 3.0, 16.0),
@@ -1832,15 +2108,15 @@ fn brand_logo(ui: &mut egui::Ui) {
         painter.rect_filled(
             egui::Rect::from_min_size(rect.min + Vec2::new(x, y), Vec2::new(w, h)),
             CornerRadius::same(1),
-            AMBER_DARK,
+            pal().amber_dark,
         );
     }
 }
 
 fn status_pill(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
     Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(pal().panel)
+        .stroke(Stroke::new(1.0, pal().line))
         .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
@@ -1857,13 +2133,13 @@ fn status_pill(ui: &mut egui::Ui, dot_color: Color32, text: &str) {
 fn amber_chip(ui: &mut egui::Ui, text: &str) {
     let max_w = ui.available_width().max(24.0);
     Frame::new()
-        .fill(AMBER_CHIP_BG)
-        .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+        .fill(pal().amber_chip_bg)
+        .stroke(Stroke::new(1.0, pal().amber_chip_border))
         .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_max_width((max_w - 18.0).max(20.0));
-            ui.add(Label::new(RichText::new(text).size(10.0).strong().color(AMBER)).truncate());
+            ui.add(Label::new(RichText::new(text).size(10.0).strong().color(pal().amber)).truncate());
         });
 }
 
@@ -1882,67 +2158,83 @@ fn primary_button(text: &str) -> Button<'static> {
         RichText::new(text.to_string())
             .size(12.5)
             .strong()
-            .color(AMBER_DARK),
+            .color(pal().amber_dark),
     )
-    .fill(AMBER)
+    .fill(pal().amber)
     .stroke(Stroke::NONE)
     .min_size(Vec2::new(0.0, 36.0))
 }
 
 fn secondary_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).size(12.5).color(TEXT))
-        .fill(BTN_BG)
-        .stroke(Stroke::new(1.0, LINE2))
+    Button::new(RichText::new(text.to_string()).size(12.5).color(pal().text))
+        .fill(pal().btn_bg)
+        .stroke(Stroke::new(1.0, pal().line2))
         .min_size(Vec2::new(0.0, 36.0))
 }
 
 fn small_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).size(11.0).color(TEXT))
-        .fill(BTN_BG)
-        .stroke(Stroke::new(1.0, LINE2))
+    Button::new(RichText::new(text.to_string()).size(11.0).color(pal().text))
+        .fill(pal().btn_bg)
+        .stroke(Stroke::new(1.0, pal().line2))
         .min_size(Vec2::new(0.0, 28.0))
 }
 
-fn configure_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.window_stroke = Stroke::new(1.0, LINE2);
-    visuals.window_corner_radius = CornerRadius::same(theme::RADIUS_PANEL);
-    visuals.extreme_bg_color = INPUT_BG;
-    visuals.faint_bg_color = PANEL2;
-    visuals.error_fg_color = RED;
-    visuals.warn_fg_color = AMBER;
-    visuals.hyperlink_color = AMBER;
-    visuals.selection.bg_fill = c32(theme::AMBER_SELECTION);
-    visuals.selection.stroke = Stroke::new(1.0, AMBER);
-
+fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
+    let resolved = cfg.resolve();
+    set_ui_palette(&resolved);
+    let p = pal();
     let radius = CornerRadius::same(theme::RADIUS_CONTROL);
-    visuals.widgets.noninteractive.bg_fill = PANEL;
-    visuals.widgets.noninteractive.weak_bg_fill = PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    let mut visuals = if p.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.panel;
+    visuals.window_stroke = Stroke::new(1.0, p.line2);
+    visuals.window_corner_radius = CornerRadius::same(theme::RADIUS_PANEL);
+    visuals.extreme_bg_color = p.input_bg;
+    visuals.faint_bg_color = p.panel2;
+    visuals.error_fg_color = RED;
+    visuals.warn_fg_color = p.amber;
+    visuals.hyperlink_color = p.amber;
+    visuals.selection.bg_fill = p.accent_selection;
+    visuals.selection.stroke = Stroke::new(1.0, p.amber);
+
+    visuals.widgets.noninteractive.bg_fill = p.panel;
+    visuals.widgets.noninteractive.weak_bg_fill = p.panel;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = BTN_BG;
-    visuals.widgets.inactive.weak_bg_fill = BTN_BG;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE2);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    let inactive_stroke = if cfg.preset == ThemePreset::HighContrastStage && cfg.custom_panel.is_none() {
+        Stroke::new(1.5, p.amber)
+    } else {
+        Stroke::new(1.0, p.line2)
+    };
+    visuals.widgets.inactive.bg_fill = p.btn_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.btn_bg;
+    visuals.widgets.inactive.bg_stroke = inactive_stroke;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.inactive.corner_radius = radius;
 
-    visuals.widgets.hovered.bg_fill = BTN_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = BTN_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, LINE_HOVER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.bg_fill = p.btn_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.btn_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.line_hover);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.hovered.corner_radius = radius;
 
-    visuals.widgets.active.bg_fill = BTN_ACTIVE;
-    visuals.widgets.active.weak_bg_fill = BTN_ACTIVE;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, AMBER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.active.bg_fill = p.btn_active;
+    visuals.widgets.active.weak_bg_fill = p.btn_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.amber);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.active.corner_radius = radius;
 
     ctx.set_visuals(visuals);
+}
+
+fn configure_style(ctx: &egui::Context) {
+    apply_theme_config(ctx, &ThemeConfig::default());
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(12.0, 8.0);

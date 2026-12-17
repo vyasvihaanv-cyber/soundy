@@ -315,6 +315,7 @@ mod tests {
             },
             next_scene: None,
             library_count: 14,
+            theme: Some(crate::ThemeConfig::default()),
             sent_at: 123456,
         };
         let state_bytes = encode_state_sysex(&state).unwrap();

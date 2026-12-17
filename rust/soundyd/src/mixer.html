@@ -1605,8 +1605,56 @@
         }
       }
 
+      const THEME_PRESETS = {
+        amberStage: { accent: [255, 180, 84], bg: [11, 13, 16], panel: [18, 21, 25] },
+        cyanStudio: { accent: [56, 189, 248], bg: [11, 13, 16], panel: [18, 21, 25] },
+        emeraldCue: { accent: [52, 211, 153], bg: [11, 13, 16], panel: [18, 21, 25] },
+        violetPulse: { accent: [167, 139, 250], bg: [11, 13, 16], panel: [18, 21, 25] },
+        crimsonLive: { accent: [244, 63, 94], bg: [11, 13, 16], panel: [18, 21, 25] },
+        highContrastStage: { accent: [255, 214, 10], bg: [4, 4, 6], panel: [11, 12, 16] },
+        daylightStage: { accent: [217, 119, 6], bg: [241, 244, 248], panel: [255, 255, 255] },
+      };
+      let lastAppliedThemeKey = '';
+
+      function applyWebTheme(cfg) {
+        if (!cfg) return;
+        const key = JSON.stringify(cfg);
+        if (key === lastAppliedThemeKey) return;
+        lastAppliedThemeKey = key;
+        const def = THEME_PRESETS[cfg.preset] || THEME_PRESETS.amberStage;
+        const accent = Array.isArray(cfg.customAccent) ? cfg.customAccent : def.accent;
+        const bg = Array.isArray(cfg.customBg) ? cfg.customBg : def.bg;
+        const panel = Array.isArray(cfg.customPanel) ? cfg.customPanel : def.panel;
+        const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+        const hex = (c) => '#' + c.map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')).join('');
+        const luma = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        const isLight = luma(bg) > 140;
+        const root = document.documentElement.style;
+        root.setProperty('--bg', hex(bg));
+        root.setProperty('--topbar', hex(mix(bg, panel, 0.45)));
+        root.setProperty('--panel', hex(panel));
+        root.setProperty('--panel2', hex(mix(panel, isLight ? [15, 23, 42] : [255, 255, 255], isLight ? 0.04 : 0.04)));
+        root.setProperty('--input-bg', hex(isLight ? mix(panel, [226, 232, 240], 0.5) : mix(bg, panel, 0.25)));
+        root.setProperty('--btn-bg', hex(mix(panel, isLight ? [226, 232, 240] : [255, 255, 255], isLight ? 0.45 : 0.07)));
+        root.setProperty('--btn-hover', hex(mix(panel, isLight ? [203, 213, 225] : [255, 255, 255], isLight ? 0.55 : 0.13)));
+        root.setProperty('--btn-active', hex(mix(panel, isLight ? [148, 163, 184] : [255, 255, 255], isLight ? 0.65 : 0.18)));
+        root.setProperty('--line', hex(mix(panel, isLight ? [100, 116, 139] : [255, 255, 255], isLight ? 0.42 : 0.10)));
+        root.setProperty('--line2', hex(mix(panel, isLight ? [71, 85, 105] : [255, 255, 255], isLight ? 0.55 : 0.17)));
+        root.setProperty('--line-hover', hex(mix(panel, isLight ? [71, 85, 105] : [255, 255, 255], isLight ? 0.65 : 0.27)));
+        root.setProperty('--text', isLight ? '#0f172a' : '#eef2f7');
+        root.setProperty('--dim', isLight ? '#475569' : '#8e98a6');
+        root.setProperty('--dim2', isLight ? '#64748b' : '#636d7a');
+        root.setProperty('--amber', hex(accent));
+        root.setProperty('--amber-dark', luma(accent) > 138 ? hex(mix(accent, [8, 10, 14], 0.86)) : '#ffffff');
+        root.setProperty('--amber-chip-bg', hex(mix(panel, accent, 0.10)));
+        root.setProperty('--amber-chip-border', hex(mix(panel, accent, 0.32)));
+        const metaTheme = document.querySelector('meta[name="theme-color"]');
+        if (metaTheme) metaTheme.setAttribute('content', hex(bg));
+      }
+
       function renderState(payload) {
         state = payload;
+        if (payload && payload.theme) applyWebTheme(payload.theme);
         const now = performance.now();
 
         if (!payload) {

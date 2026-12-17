@@ -236,6 +236,8 @@ pub struct DesktopState {
     pub scene: SceneState,
     pub next_scene: Option<NextSceneState>,
     pub library_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<crate::ThemeConfig>,
     pub sent_at: u64,
 }
 

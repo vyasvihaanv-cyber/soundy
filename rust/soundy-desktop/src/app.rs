@@ -1,4 +1,4 @@
-//! Native egui desktop UI for Soundy: flat dark styling, scene list, pad grid,
+﻿//! Native egui desktop UI for Soundy: flat dark styling, scene list, pad grid,
 //! Now Playing cards, pairing QR dialog, scene editor and zip import.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,8 +19,8 @@ use soundy_core::midi_proto::{MidiPacket, MidiStatusSummary};
 use soundy_core::{
     clean_hotkey, clean_name, natural_cmp, now_ms, random_hex, theme, AddressInfo, DesktopState,
     DuckRole, InfoResponse, LibraryResponse, MixerCommand, MixerPermission, NextSceneState,
-    PadCategory, PairingResponse, Scene, SceneState, ScriptCue, Track, TrackConfig, TrackDefaults,
-    TrackEditRequest, TrackState, UpdateCheck,
+    PadCategory, PairingResponse, Scene, SceneState, ScriptCue, ThemeConfig, ThemePalette,
+    ThemePreset, Track, TrackConfig, TrackDefaults, TrackEditRequest, TrackState, UpdateCheck,
 };
 
 use crate::audio::{list_output_devices, Decoded, PlayOptions, SoundEngine};
@@ -30,7 +30,7 @@ use crate::net::{spawn_net, ImportSource, NetConfig, NetEvent, NetHandle};
 use crate::pdf_view::PdfViewerState;
 use crate::prefs::{
     MidiBinding, MidiSourceKind, MidiTarget, Prefs, SavedVoice, SessionSnapshot, ShortcutMap,
-    ShowProfile, ThemePreset,
+    ShowProfile,
 };
 use crate::tray::{TrayCommand, TrayHandle};
 use crate::usb::UsbSnapshot;
@@ -39,31 +39,113 @@ const fn c32(rgb: theme::Rgb) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-const BG: Color32 = c32(theme::BG);
-const TOPBAR: Color32 = c32(theme::TOPBAR);
-const PANEL: Color32 = c32(theme::PANEL);
-const PANEL2: Color32 = c32(theme::PANEL2);
-const INPUT_BG: Color32 = c32(theme::INPUT_BG);
-const BTN_BG: Color32 = c32(theme::BTN_BG);
-const BTN_HOVER: Color32 = c32(theme::BTN_HOVER);
-const BTN_ACTIVE: Color32 = c32(theme::BTN_ACTIVE);
-const LINE: Color32 = c32(theme::LINE);
-const LINE2: Color32 = c32(theme::LINE2);
-const LINE_HOVER: Color32 = c32(theme::LINE_HOVER);
-const TEXT: Color32 = c32(theme::TEXT);
-const DIM: Color32 = c32(theme::DIM);
-const DIM2: Color32 = c32(theme::DIM2);
-const AMBER: Color32 = c32(theme::AMBER);
-const AMBER_HOVER: Color32 = c32(theme::AMBER_HOVER);
-const AMBER_DOWN: Color32 = c32(theme::AMBER_DOWN);
-const AMBER_DARK: Color32 = c32(theme::AMBER_DARK);
-const AMBER_SUB: Color32 = c32(theme::AMBER_SUB);
-const AMBER_CHIP_BG: Color32 = c32(theme::AMBER_CHIP_BG);
-const AMBER_CHIP_BORDER: Color32 = c32(theme::AMBER_CHIP_BORDER);
-const AMBER_ROW_BG: Color32 = c32(theme::AMBER_ROW_BG);
-const AMBER_ROW_BORDER: Color32 = c32(theme::AMBER_ROW_BORDER);
-const AMBER_PLAYING_BG: Color32 = c32(theme::AMBER_PLAYING_BG);
-const AMBER_PLAYING_PRESS: Color32 = c32(theme::AMBER_PLAYING_PRESS);
+#[derive(Clone, Copy)]
+struct UiPalette {
+    bg: Color32,
+    topbar: Color32,
+    panel: Color32,
+    panel2: Color32,
+    input_bg: Color32,
+    btn_bg: Color32,
+    btn_hover: Color32,
+    btn_active: Color32,
+    line: Color32,
+    line2: Color32,
+    line_hover: Color32,
+    text: Color32,
+    dim: Color32,
+    dim2: Color32,
+    amber: Color32,
+    amber_hover: Color32,
+    amber_down: Color32,
+    amber_dark: Color32,
+    amber_sub: Color32,
+    amber_chip_bg: Color32,
+    amber_chip_border: Color32,
+    amber_row_bg: Color32,
+    amber_row_border: Color32,
+    amber_playing_bg: Color32,
+    amber_playing_press: Color32,
+    accent_selection: Color32,
+    is_light: bool,
+}
+
+impl UiPalette {
+    const DEFAULT: Self = Self {
+        bg: c32(theme::BG),
+        topbar: c32(theme::TOPBAR),
+        panel: c32(theme::PANEL),
+        panel2: c32(theme::PANEL2),
+        input_bg: c32(theme::INPUT_BG),
+        btn_bg: c32(theme::BTN_BG),
+        btn_hover: c32(theme::BTN_HOVER),
+        btn_active: c32(theme::BTN_ACTIVE),
+        line: c32(theme::LINE),
+        line2: c32(theme::LINE2),
+        line_hover: c32(theme::LINE_HOVER),
+        text: c32(theme::TEXT),
+        dim: c32(theme::DIM),
+        dim2: c32(theme::DIM2),
+        amber: c32(theme::AMBER),
+        amber_hover: c32(theme::AMBER_HOVER),
+        amber_down: c32(theme::AMBER_DOWN),
+        amber_dark: c32(theme::AMBER_DARK),
+        amber_sub: c32(theme::AMBER_SUB),
+        amber_chip_bg: c32(theme::AMBER_CHIP_BG),
+        amber_chip_border: c32(theme::AMBER_CHIP_BORDER),
+        amber_row_bg: c32(theme::AMBER_ROW_BG),
+        amber_row_border: c32(theme::AMBER_ROW_BORDER),
+        amber_playing_bg: c32(theme::AMBER_PLAYING_BG),
+        amber_playing_press: c32(theme::AMBER_PLAYING_PRESS),
+        accent_selection: Color32::from_rgb(0x5a, 0x3f, 0x1c),
+        is_light: false,
+    };
+
+    fn from_theme(p: &ThemePalette) -> Self {
+        Self {
+            bg: c32(p.bg),
+            topbar: c32(p.topbar),
+            panel: c32(p.panel),
+            panel2: c32(p.panel2),
+            input_bg: c32(p.input_bg),
+            btn_bg: c32(p.btn_bg),
+            btn_hover: c32(p.btn_hover),
+            btn_active: c32(p.btn_active),
+            line: c32(p.line),
+            line2: c32(p.line2),
+            line_hover: c32(p.line_hover),
+            text: c32(p.text),
+            dim: c32(p.dim),
+            dim2: c32(p.dim2),
+            amber: c32(p.accent),
+            amber_hover: c32(p.accent_hover),
+            amber_down: c32(p.accent_down),
+            amber_dark: c32(p.accent_dark),
+            amber_sub: c32(p.accent_sub),
+            amber_chip_bg: c32(p.accent_chip_bg),
+            amber_chip_border: c32(p.accent_chip_border),
+            amber_row_bg: c32(p.accent_row_bg),
+            amber_row_border: c32(p.accent_row_border),
+            amber_playing_bg: c32(p.accent_playing_bg),
+            amber_playing_press: c32(p.accent_playing_press),
+            accent_selection: c32(p.accent_selection),
+            is_light: p.is_light,
+        }
+    }
+}
+
+std::thread_local! {
+    static UI_PAL: std::cell::Cell<UiPalette> = const { std::cell::Cell::new(UiPalette::DEFAULT) };
+}
+
+fn pal() -> UiPalette {
+    UI_PAL.with(|cell| cell.get())
+}
+
+fn set_ui_palette(theme_pal: &ThemePalette) {
+    let next = UiPalette::from_theme(theme_pal);
+    UI_PAL.with(|cell| cell.set(next));
+}
 const RED: Color32 = c32(theme::RED);
 const RED_SOFT: Color32 = c32(theme::RED_SOFT);
 const RED_BG: Color32 = c32(theme::RED_BG);
@@ -298,7 +380,8 @@ pub struct SoundyApp {
     detached_pads_open: bool,
     restore_session: Option<SessionSnapshot>,
     last_session_snap: Instant,
-    applied_theme: Option<ThemePreset>,
+    applied_theme: Option<ThemeConfig>,
+    themes_open: bool,
     importing: bool,
     import_queue: VecDeque<(String, ImportSource)>,
     toast: Option<Toast>,
@@ -414,6 +497,7 @@ impl SoundyApp {
             restore_session,
             last_session_snap: now,
             applied_theme: None,
+            themes_open: false,
             importing: false,
             import_queue: VecDeque::new(),
             toast: None,
@@ -860,18 +944,18 @@ impl SoundyApp {
     fn load_status(&self) -> (String, Color32) {
         let total = self.library.len();
         if total == 0 {
-            return ("No sounds yet".to_string(), DIM);
+            return ("No sounds yet".to_string(), pal().dim);
         }
         let (ready, loading, failed) = self.decode_counts();
         if loading > 0 {
             (
                 format!("Loading {}/{}...", total - loading, total),
-                AMBER,
+                pal().amber,
             )
         } else if failed > 0 {
             (
                 format!("{} ready - {} failed", ready, failed),
-                AMBER,
+                pal().amber,
             )
         } else {
             (format!("{total} sounds ready"), GREEN)
@@ -974,6 +1058,7 @@ impl SoundyApp {
                 index: i + 1,
             }),
             library_count: self.library.len(),
+            theme: Some(self.prefs.theme_config()),
             sent_at: now_ms(),
         }
     }
@@ -2005,9 +2090,9 @@ impl SoundyApp {
         }
         self.show_toast(
             if self.prefs.live_lock {
-                "LIVE LOCK enabled — layout & edits protected"
+                "LIVE LOCK enabled â€” layout & edits protected"
             } else {
-                "Live Lock disabled — editing unlocked"
+                "Live Lock disabled â€” editing unlocked"
             },
             false,
         );
@@ -2015,7 +2100,7 @@ impl SoundyApp {
 
     fn deny_if_locked(&mut self) -> bool {
         if self.prefs.live_lock {
-            self.show_toast("Live Lock is active — unlock before editing", true);
+            self.show_toast("Live Lock is active â€” unlock before editing", true);
             true
         } else {
             false
@@ -2279,6 +2364,7 @@ impl SoundyApp {
             || self.cue_editor.is_some()
             || self.midi_modal_open
             || self.midi_guide_open
+            || self.themes_open
             || self.restore_session.is_some()
     }
 
@@ -2492,12 +2578,7 @@ impl SoundyApp {
                     });
                 }
                 ui.menu_button("Stage Theme", |ui| {
-                    for preset in [
-                        ThemePreset::AmberStage,
-                        ThemePreset::CyanStudio,
-                        ThemePreset::EmeraldCue,
-                        ThemePreset::HighContrastStage,
-                    ] {
+                    for preset in ThemePreset::ALL {
                         let active = self.prefs.theme_preset == preset;
                         if ui.selectable_label(active, preset.label()).clicked() {
                             self.prefs.theme_preset = preset;
@@ -2505,8 +2586,14 @@ impl SoundyApp {
                             if self.persist_prefs {
                                 self.prefs.save();
                             }
+                            self.request_state();
                             ui.close();
                         }
+                    }
+                    ui.separator();
+                    if ui.button("Themes & Custom Colors...").clicked() {
+                        self.themes_open = true;
+                        ui.close();
                     }
                 });
                 if ui.button("Refresh library   F5").clicked() {
@@ -2708,7 +2795,7 @@ impl SoundyApp {
                         Label::new(
                             RichText::new("Right-click scenes & pads to rename, edit or rearrange")
                                 .size(10.0)
-                                .color(DIM2),
+                                .color(pal().dim2),
                         )
                         .truncate(),
                     );
@@ -2758,15 +2845,15 @@ impl SoundyApp {
                 RichText::new(usb_text).size(11.0).color(if usb_active > 0 {
                     GREEN
                 } else if usb_devices > 0 {
-                    AMBER
+                    pal().amber
                 } else {
-                    TEXT
+                    pal().text
                 }),
             )
-            .fill(if usb_active > 0 { GREEN_BG } else { BTN_BG })
+            .fill(if usb_active > 0 { GREEN_BG } else { pal().btn_bg })
             .stroke(Stroke::new(
                 1.0,
-                if usb_active > 0 { GREEN_BORDER } else { LINE2 },
+                if usb_active > 0 { GREEN_BORDER } else { pal().line2 },
             ))
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add(usb_btn).clicked() {
@@ -2783,13 +2870,13 @@ impl SoundyApp {
                 RichText::new(bt_text).size(11.0).color(if bt_connected > 0 {
                     GREEN
                 } else {
-                    TEXT
+                    pal().text
                 }),
             )
-            .fill(if bt_connected > 0 { GREEN_BG } else { BTN_BG })
+            .fill(if bt_connected > 0 { GREEN_BG } else { pal().btn_bg })
             .stroke(Stroke::new(
                 1.0,
-                if bt_connected > 0 { GREEN_BORDER } else { LINE2 },
+                if bt_connected > 0 { GREEN_BORDER } else { pal().line2 },
             ))
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add(bt_btn).clicked() {
@@ -2800,9 +2887,9 @@ impl SoundyApp {
                 self.net.fetch_addresses();
             }
 
-            let pair_btn = Button::new(RichText::new("Phone / WebUI").size(11.0).strong().color(AMBER))
-                .fill(AMBER_CHIP_BG)
-                .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+            let pair_btn = Button::new(RichText::new("Phone / WebUI").size(11.0).strong().color(pal().amber))
+                .fill(pal().amber_chip_bg)
+                .stroke(Stroke::new(1.0, pal().amber_chip_border))
                 .min_size(Vec2::new(0.0, 26.0));
             if ui.add(pair_btn).clicked() {
                 self.open_pair();
@@ -2819,6 +2906,9 @@ impl SoundyApp {
             if ui.add(small_button("Diagnostics")).clicked() {
                 self.open_diagnostics();
             }
+            if ui.add(small_button("Themes")).clicked() {
+                self.themes_open = true;
+            }
 
             let lock_btn = Button::new(
                 RichText::new(if self.prefs.live_lock {
@@ -2828,12 +2918,12 @@ impl SoundyApp {
                 })
                 .size(11.0)
                 .strong()
-                .color(if self.prefs.live_lock { AMBER_DARK } else { DIM }),
+                .color(if self.prefs.live_lock { pal().amber_dark } else { pal().dim }),
             )
-            .fill(if self.prefs.live_lock { AMBER } else { BTN_BG })
+            .fill(if self.prefs.live_lock { pal().amber } else { pal().btn_bg })
             .stroke(Stroke::new(
                 1.0,
-                if self.prefs.live_lock { AMBER } else { LINE2 },
+                if self.prefs.live_lock { pal().amber } else { pal().line2 },
             ))
             .min_size(Vec2::new(0.0, 26.0));
             if ui
@@ -2852,12 +2942,12 @@ impl SoundyApp {
                 })
                 .size(11.0)
                 .strong()
-                .color(if self.script_open { AMBER } else { TEXT }),
+                .color(if self.script_open { pal().amber } else { pal().text }),
             )
-            .fill(if self.script_open { AMBER_CHIP_BG } else { BTN_BG })
+            .fill(if self.script_open { pal().amber_chip_bg } else { pal().btn_bg })
             .stroke(Stroke::new(
                 1.0,
-                if self.script_open { AMBER_CHIP_BORDER } else { LINE2 },
+                if self.script_open { pal().amber_chip_border } else { pal().line2 },
             ))
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add(script_btn).clicked() {
@@ -2871,12 +2961,12 @@ impl SoundyApp {
                     "2nd Window"
                 })
                 .size(11.0)
-                .color(if self.detached_pads_open { AMBER } else { TEXT }),
+                .color(if self.detached_pads_open { pal().amber } else { pal().text }),
             )
-            .fill(if self.detached_pads_open { AMBER_CHIP_BG } else { BTN_BG })
+            .fill(if self.detached_pads_open { pal().amber_chip_bg } else { pal().btn_bg })
             .stroke(Stroke::new(
                 1.0,
-                if self.detached_pads_open { AMBER_CHIP_BORDER } else { LINE2 },
+                if self.detached_pads_open { pal().amber_chip_border } else { pal().line2 },
             ))
             .min_size(Vec2::new(0.0, 26.0));
             if ui
@@ -2948,7 +3038,7 @@ impl SoundyApp {
         } else {
             format!("{total_mixers} mixers")
         };
-        let dot_color = if self.connected { GREEN } else { AMBER };
+        let dot_color = if self.connected { GREEN } else { pal().amber };
         if self
             .go_flash
             .map(|at| at.elapsed() > Duration::from_millis(360))
@@ -2966,21 +3056,21 @@ impl SoundyApp {
             ui.vertical(|ui| {
                 ui.add_space(4.0);
                 ui.add(Label::new(
-                    RichText::new("SOUNDY").strong().size(15.5).color(TEXT),
+                    RichText::new("SOUNDY").strong().size(15.5).color(pal().text),
                 ));
                 ui.add(Label::new(
-                    RichText::new("SHOW CONTROL").size(8.5).color(DIM2),
+                    RichText::new("SHOW CONTROL").size(8.5).color(pal().dim2),
                 ));
             });
             ui.add_space(6.0);
 
             let (go_rect, go_resp) = ui.allocate_exact_size(Vec2::new(144.0, 46.0), Sense::click());
             let go_fill = if go_resp.is_pointer_button_down_on() {
-                AMBER_DOWN
+                pal().amber_down
             } else if go_resp.hovered() {
-                AMBER_HOVER
+                pal().amber_hover
             } else {
-                AMBER
+                pal().amber
             };
             let painter = ui.painter();
             painter.rect_filled(go_rect, CornerRadius::same(theme::RADIUS_CARD), go_fill);
@@ -3000,14 +3090,14 @@ impl SoundyApp {
                 Align2::CENTER_TOP,
                 "NEXT",
                 FontId::proportional(17.5),
-                AMBER_DARK,
+                pal().amber_dark,
             );
             text_painter.text(
                 egui::pos2(go_rect.center().x, go_rect.top() + 28.0),
                 Align2::CENTER_TOP,
                 shorten(&next_name, 18),
                 FontId::proportional(10.0),
-                AMBER_SUB,
+                pal().amber_sub,
             );
             if go_resp.clicked() {
                 self.next_scene();
@@ -3020,10 +3110,10 @@ impl SoundyApp {
                 RichText::new("X-Fade")
                     .size(11.5)
                     .strong()
-                    .color(AMBER),
+                    .color(pal().amber),
             )
-            .fill(AMBER_CHIP_BG)
-            .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+            .fill(pal().amber_chip_bg)
+            .stroke(Stroke::new(1.0, pal().amber_chip_border))
             .min_size(Vec2::new(0.0, 36.0));
             if ui
                 .add_enabled(!self.scenes.is_empty(), xfade_btn)
@@ -3049,7 +3139,7 @@ impl SoundyApp {
             }
 
             ui.add_space(4.0);
-            ui.add(Label::new(RichText::new("MASTER").size(10.0).strong().color(DIM)));
+            ui.add(Label::new(RichText::new("MASTER").size(10.0).strong().color(pal().dim)));
             let mut master = self.master.clamp(0.0, 1.0);
             let fader_w = if ui.available_width() > 430.0 {
                 122.0
@@ -3057,9 +3147,9 @@ impl SoundyApp {
                 96.0
             };
             let accent = if self.engine.master_muted {
-                AMBER_CHIP_BORDER
+                pal().amber_chip_border
             } else {
-                AMBER
+                pal().amber
             };
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
@@ -3076,16 +3166,16 @@ impl SoundyApp {
                 })
                 .size(11.0)
                 .strong()
-                .color(AMBER),
+                .color(pal().amber),
             ));
             let m_mute_btn = Button::new(
                 RichText::new(if self.engine.master_muted { "UNMUTE" } else { "MUTE" })
                     .size(10.0)
                     .strong()
-                    .color(if self.engine.master_muted { AMBER_DARK } else { TEXT }),
+                    .color(if self.engine.master_muted { pal().amber_dark } else { pal().text }),
             )
-            .fill(if self.engine.master_muted { AMBER } else { BTN_BG })
-            .stroke(Stroke::new(1.0, if self.engine.master_muted { AMBER } else { LINE2 }))
+            .fill(if self.engine.master_muted { pal().amber } else { pal().btn_bg })
+            .stroke(Stroke::new(1.0, if self.engine.master_muted { pal().amber } else { pal().line2 }))
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add(m_mute_btn).clicked() {
                 self.set_master_muted(!self.engine.master_muted);
@@ -3126,8 +3216,8 @@ impl SoundyApp {
         let full = ui.available_size();
         let inner = Vec2::new((full.x - 24.0).max(160.0), (full.y - 24.0).max(140.0));
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -3155,7 +3245,7 @@ impl SoundyApp {
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
-                                Label::new(RichText::new("SCENES").size(10.5).strong().color(DIM))
+                                Label::new(RichText::new("SCENES").size(10.5).strong().color(pal().dim))
                                     .truncate(),
                             );
                         });
@@ -3180,12 +3270,12 @@ impl SoundyApp {
                                     self.scenes[next_index].name
                                 ))
                                 .size(9.5)
-                                .color(DIM2),
+                                .color(pal().dim2),
                             )
                             .truncate(),
                         );
                     } else if !self.scenes.is_empty() {
-                        ui.add(Label::new(RichText::new("NEXT: END").size(9.5).color(DIM2)));
+                        ui.add(Label::new(RichText::new("NEXT: END").size(9.5).color(pal().dim2)));
                     }
                 });
                 ui.add_space(6.0);
@@ -3220,7 +3310,7 @@ impl SoundyApp {
                                         "No scenes yet. Create one with + Scene, or import a .zip whose folders become scenes.",
                                     )
                                     .size(11.5)
-                                    .color(DIM2),
+                                    .color(pal().dim2),
                                 )
                                 .wrap(),
                             );
@@ -3444,7 +3534,7 @@ impl SoundyApp {
                                     if self.library.len() == 1 { "" } else { "s" }
                                 ))
                                 .size(10.0)
-                                .color(DIM2),
+                                .color(pal().dim2),
                             )
                             .truncate(),
                         );
@@ -3479,8 +3569,8 @@ impl SoundyApp {
         let full = ui.available_size();
         let inner = Vec2::new((full.x - 24.0).max(160.0), (full.y - 24.0).max(140.0));
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -3532,11 +3622,11 @@ impl SoundyApp {
                                 if filtered.len() == 1 { "" } else { "s" }
                             ))
                             .size(10.0)
-                            .color(DIM2),
+                            .color(pal().dim2),
                         ));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(Label::new(
-                                RichText::new("PADS").size(10.5).strong().color(DIM),
+                                RichText::new("PADS").size(10.5).strong().color(pal().dim),
                             ));
                             amber_chip(ui, &scene_label);
                         });
@@ -3580,7 +3670,7 @@ impl SoundyApp {
                         ui.add_space(28.0);
                         ui.vertical_centered(|ui| {
                             ui.add(Label::new(
-                                RichText::new("No sounds yet.").strong().size(15.0).color(TEXT),
+                                RichText::new("No sounds yet.").strong().size(15.0).color(pal().text),
                             ));
                             ui.add_space(4.0);
                             ui.add(
@@ -3589,7 +3679,7 @@ impl SoundyApp {
                                         "Drop a .zip here, import one, or copy audio files into the library folder.",
                                     )
                                     .size(12.0)
-                                    .color(DIM),
+                                    .color(pal().dim),
                                 )
                                 .wrap(),
                             );
@@ -3606,7 +3696,7 @@ impl SoundyApp {
                                 ui.add_space(8.0);
                                 ui.add(
                                     Label::new(
-                                        RichText::new(&info.library_dir).size(10.0).color(DIM2),
+                                        RichText::new(&info.library_dir).size(10.0).color(pal().dim2),
                                     )
                                     .wrap(),
                                 );
@@ -3616,21 +3706,21 @@ impl SoundyApp {
                 } else {
                     if self.scenes_loaded && self.scenes.is_empty() {
                         Frame::new()
-                            .fill(PANEL2)
-                            .stroke(Stroke::new(1.0, LINE))
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
                             .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.add(Label::new(
-                                    RichText::new("No scenes yet.").strong().size(12.5).color(TEXT),
+                                    RichText::new("No scenes yet.").strong().size(12.5).color(pal().text),
                                 ));
                                 ui.add(Label::new(
                                     RichText::new(
                                         "Scenes are your ordered cue list. Create one and pick its sounds, or import a .zip - each subfolder becomes a scene.",
                                     )
                                     .size(11.0)
-                                    .color(DIM),
+                                    .color(pal().dim),
                                 ).wrap());
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -4064,8 +4154,8 @@ impl SoundyApp {
         let full = ui.available_size();
         let inner = Vec2::new((full.x - 24.0).max(160.0), (full.y - 24.0).max(140.0));
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -4079,12 +4169,12 @@ impl SoundyApp {
                                 RichText::new(format!("{count} live"))
                                     .size(10.0)
                                     .strong()
-                                    .color(AMBER),
+                                    .color(pal().amber),
                             ));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(Label::new(
-                                RichText::new("NOW PLAYING").size(10.5).strong().color(DIM),
+                                RichText::new("NOW PLAYING").size(10.5).strong().color(pal().dim),
                             ));
                         });
                     });
@@ -4118,13 +4208,13 @@ impl SoundyApp {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         ui.add(Label::new(
-                            RichText::new("Nothing playing.").size(12.5).color(DIM),
+                            RichText::new("Nothing playing.").size(12.5).color(pal().dim),
                         ));
                         ui.add(
                             Label::new(
                                 RichText::new("Sounds you trigger show up here.")
                                     .size(10.5)
-                                    .color(DIM2),
+                                    .color(pal().dim2),
                             )
                             .wrap(),
                         );
@@ -4139,10 +4229,10 @@ impl SoundyApp {
                         .show(ui, |ui| {
                             for row in &rows {
                                 let card = Frame::new()
-                                    .fill(PANEL2)
+                                    .fill(pal().panel2)
                                     .stroke(Stroke::new(
                                         1.0,
-                                        if row.muted { AMBER_CHIP_BORDER } else { LINE },
+                                        if row.muted { pal().amber_chip_border } else { pal().line },
                                     ))
                                     .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                                     .inner_margin(Margin::same(10))
@@ -4168,7 +4258,7 @@ impl SoundyApp {
                                                                     RichText::new(&row.name)
                                                                         .size(12.5)
                                                                         .strong()
-                                                                        .color(TEXT),
+                                                                        .color(pal().text),
                                                                 )
                                                                 .truncate(),
                                                             );
@@ -4186,7 +4276,7 @@ impl SoundyApp {
                                                 ))
                                                 .size(11.0)
                                                 .strong()
-                                                .color(AMBER),
+                                                .color(pal().amber),
                                             ));
                                         } else {
                                             let ratio = if row.duration > 0.0 {
@@ -4212,7 +4302,7 @@ impl SoundyApp {
                                             painter.rect_filled(
                                                 bar_rect,
                                                 CornerRadius::same(3),
-                                                INPUT_BG,
+                                                pal().input_bg,
                                             );
                                             if let Some(peaks) = &row.peaks {
                                                 let n = peaks.len().max(1);
@@ -4226,7 +4316,7 @@ impl SoundyApp {
                                                         egui::pos2(x + bar_w * 0.5, bar_rect.center().y),
                                                         Vec2::new(bar_w, h),
                                                     );
-                                                    let col = if x <= play_x { AMBER } else { LINE_HOVER };
+                                                    let col = if x <= play_x { pal().amber } else { pal().line_hover };
                                                     painter.rect_filled(r, CornerRadius::same(1), col);
                                                 }
                                             } else if ratio > 0.0 {
@@ -4238,7 +4328,7 @@ impl SoundyApp {
                                                 painter.rect_filled(
                                                     fill,
                                                     CornerRadius::same(3),
-                                                    AMBER,
+                                                    pal().amber,
                                                 );
                                             }
                                             if row.duration > 0.0 {
@@ -4248,7 +4338,7 @@ impl SoundyApp {
                                                         egui::pos2(knob_x, bar_rect.top()),
                                                         egui::pos2(knob_x, bar_rect.bottom()),
                                                     ],
-                                                    Stroke::new(1.5, TEXT),
+                                                    Stroke::new(1.5, pal().text),
                                                 );
                                             }
                                             ui.add_space(2.0);
@@ -4267,7 +4357,7 @@ impl SoundyApp {
                                                         })
                                                         .size(9.5)
                                                         .strong()
-                                                        .color(if row.looping { AMBER } else { DIM2 }),
+                                                        .color(if row.looping { pal().amber } else { pal().dim2 }),
                                                     ));
                                                     ui.with_layout(
                                                         Layout::left_to_right(Align::Center),
@@ -4279,7 +4369,7 @@ impl SoundyApp {
                                                                     fmt_time(row.duration)
                                                                 ))
                                                                 .size(9.5)
-                                                                .color(DIM),
+                                                                .color(pal().dim),
                                                             ));
                                                         },
                                                     );
@@ -4304,7 +4394,7 @@ impl SoundyApp {
                                                         RichText::new(pct_lbl)
                                                             .size(10.5)
                                                             .strong()
-                                                            .color(if row.muted { AMBER } else { TEXT }),
+                                                            .color(if row.muted { pal().amber } else { pal().text }),
                                                     ));
                                                     ui.with_layout(
                                                         Layout::left_to_right(Align::Center),
@@ -4313,7 +4403,7 @@ impl SoundyApp {
                                                                 RichText::new("VOLUME")
                                                                     .size(9.5)
                                                                     .strong()
-                                                                    .color(DIM2),
+                                                                    .color(pal().dim2),
                                                             ));
                                                         },
                                                     );
@@ -4323,7 +4413,7 @@ impl SoundyApp {
                                         ui.add_space(3.0);
                                         let fader_w = ui.available_width();
                                         let fader_color =
-                                            if row.muted { AMBER_CHIP_BORDER } else { AMBER };
+                                            if row.muted { pal().amber_chip_border } else { pal().amber };
                                         if studio_fader(
                                             ui,
                                             &mut gain,
@@ -4347,16 +4437,16 @@ impl SoundyApp {
                                                     RichText::new("UNMUTE")
                                                         .size(9.5)
                                                         .strong()
-                                                        .color(AMBER_DARK),
+                                                        .color(pal().amber_dark),
                                                 )
-                                                .fill(AMBER)
+                                                .fill(pal().amber)
                                                 .stroke(Stroke::NONE)
                                             } else {
                                                 Button::new(
-                                                    RichText::new("MUTE").size(9.5).color(TEXT),
+                                                    RichText::new("MUTE").size(9.5).color(pal().text),
                                                 )
-                                                .fill(BTN_BG)
-                                                .stroke(Stroke::new(1.0, LINE2))
+                                                .fill(pal().btn_bg)
+                                                .stroke(Stroke::new(1.0, pal().line2))
                                             }
                                             .min_size(Vec2::new(btn_w, 26.0));
                                             if ui.add(mute_btn).clicked() {
@@ -4370,12 +4460,12 @@ impl SoundyApp {
                                                     "1-SHOT"
                                                 })
                                                 .size(9.5)
-                                                .color(if row.looping { AMBER } else { TEXT }),
+                                                .color(if row.looping { pal().amber } else { pal().text }),
                                             )
-                                            .fill(if row.looping { AMBER_CHIP_BG } else { BTN_BG })
+                                            .fill(if row.looping { pal().amber_chip_bg } else { pal().btn_bg })
                                             .stroke(Stroke::new(
                                                 1.0,
-                                                if row.looping { AMBER_CHIP_BORDER } else { LINE2 },
+                                                if row.looping { pal().amber_chip_border } else { pal().line2 },
                                             ))
                                             .min_size(Vec2::new(btn_w, 26.0));
                                             if ui.add(loop_btn).clicked() {
@@ -4386,10 +4476,10 @@ impl SoundyApp {
                                                 RichText::new("FADE")
                                                     .size(9.5)
                                                     .strong()
-                                                    .color(AMBER),
+                                                    .color(pal().amber),
                                             )
-                                            .fill(AMBER_CHIP_BG)
-                                            .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+                                            .fill(pal().amber_chip_bg)
+                                            .stroke(Stroke::new(1.0, pal().amber_chip_border))
                                             .min_size(Vec2::new(btn_w, 26.0));
                                             if ui
                                                 .add(fade_btn)
@@ -4530,11 +4620,11 @@ impl SoundyApp {
                 RichText::new(if is_edit { "Edit scene" } else { "New scene" })
                     .size(16.0)
                     .strong()
-                    .color(TEXT),
+                    .color(pal().text),
             ));
             ui.add_space(8.0);
             ui.add(Label::new(
-                RichText::new("Scene name").size(10.5).color(DIM),
+                RichText::new("Scene name").size(10.5).color(pal().dim),
             ));
             let name_resp = ui.add(
                 TextEdit::singleline(&mut editor.name)
@@ -4599,7 +4689,7 @@ impl SoundyApp {
                                 "No sounds match this filter."
                             })
                             .size(11.5)
-                            .color(DIM2),
+                            .color(pal().dim2),
                         ));
                     }
                     for track in &visible {
@@ -4616,7 +4706,7 @@ impl SoundyApp {
                                                     track.folder.as_str()
                                                 })
                                                 .size(9.5)
-                                                .color(DIM2),
+                                                .color(pal().dim2),
                                             )
                                             .truncate(),
                                         );
@@ -4636,7 +4726,7 @@ impl SoundyApp {
                                         }
                                         ui.add(
                                             Label::new(
-                                                RichText::new(&track.name).size(12.0).color(TEXT),
+                                                RichText::new(&track.name).size(12.0).color(pal().text),
                                             )
                                             .truncate(),
                                         );
@@ -4649,7 +4739,7 @@ impl SoundyApp {
             if active_order.len() > 1 {
                 ui.add_space(6.0);
                 ui.add(Label::new(
-                    RichText::new("Order in scene (drag or use ^ / v)").size(10.5).color(DIM),
+                    RichText::new("Order in scene (drag or use ^ / v)").size(10.5).color(pal().dim),
                 ));
                 let mut swap_req: Option<(usize, usize)> = None;
                 let mut move_req: Option<(usize, usize)> = None;
@@ -4663,8 +4753,8 @@ impl SoundyApp {
                             if let Some(track) = self.track_index.get(id) {
                                 ui.push_id(("ord", id), |ui| {
                                     let row_frame = Frame::new()
-                                        .fill(PANEL2)
-                                        .stroke(Stroke::new(1.0, LINE))
+                                        .fill(pal().panel2)
+                                        .stroke(Stroke::new(1.0, pal().line))
                                         .corner_radius(CornerRadius::same(4))
                                         .inner_margin(Margin::symmetric(6, 2))
                                         .show(ui, |ui| {
@@ -4701,7 +4791,7 @@ impl SoundyApp {
                                                                         track.name
                                                                     ))
                                                                     .size(11.0)
-                                                                    .color(TEXT),
+                                                                    .color(pal().text),
                                                                 )
                                                                 .truncate(),
                                                             );
@@ -4720,7 +4810,7 @@ impl SoundyApp {
                                         ui.painter().rect_stroke(
                                             row_frame.response.rect,
                                             CornerRadius::same(4),
-                                            Stroke::new(1.5, AMBER),
+                                            Stroke::new(1.5, pal().amber),
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -4778,7 +4868,7 @@ impl SoundyApp {
                                     editor.selected.len()
                                 ))
                                 .size(10.5)
-                                .color(DIM),
+                                .color(pal().dim),
                             )
                             .truncate(),
                         );
@@ -4815,7 +4905,7 @@ impl SoundyApp {
         let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ctx, |ui| {
             ui.set_width(modal_w);
             ui.add(Label::new(
-                RichText::new("Delete scene?").size(15.0).strong().color(TEXT),
+                RichText::new("Delete scene?").size(15.0).strong().color(pal().text),
             ));
             ui.add_space(6.0);
             ui.add(
@@ -4825,7 +4915,7 @@ impl SoundyApp {
                         scene.name
                     ))
                     .size(12.0)
-                    .color(DIM),
+                    .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -4864,7 +4954,7 @@ impl SoundyApp {
         let modal = egui::Modal::new(egui::Id::unique("rename_scene")).show(ctx, |ui| {
             ui.set_width(modal_w);
             ui.add(Label::new(
-                RichText::new("Rename scene").size(15.0).strong().color(TEXT),
+                RichText::new("Rename scene").size(15.0).strong().color(pal().text),
             ));
             ui.add_space(6.0);
             let resp = ui.add(
@@ -4915,14 +5005,14 @@ impl SoundyApp {
         let modal = egui::Modal::new(egui::Id::unique("rename_sound")).show(ctx, |ui| {
             ui.set_width(modal_w);
             ui.add(Label::new(
-                RichText::new("Rename sound").size(15.0).strong().color(TEXT),
+                RichText::new("Rename sound").size(15.0).strong().color(pal().text),
             ));
             ui.add_space(4.0);
             ui.add(
                 Label::new(
                     RichText::new("Renames the audio file on disk and updates all scenes.")
                         .size(11.0)
-                        .color(DIM),
+                        .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -4999,7 +5089,7 @@ impl SoundyApp {
             ui.set_width(modal_w);
             ui.set_max_height(modal_h);
             ui.add(Label::new(
-                RichText::new("Edit sound").size(16.0).strong().color(TEXT),
+                RichText::new("Edit sound").size(16.0).strong().color(pal().text),
             ));
             ui.add_space(8.0);
             ScrollArea::vertical()
@@ -5007,7 +5097,7 @@ impl SoundyApp {
                 .max_height((modal_h - 90.0).max(180.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.add(Label::new(RichText::new("Name").size(10.5).color(DIM)));
+                    ui.add(Label::new(RichText::new("Name").size(10.5).color(pal().dim)));
                     let name_resp = ui.add(
                         TextEdit::singleline(&mut state.name)
                             .char_limit(100)
@@ -5019,7 +5109,7 @@ impl SoundyApp {
                     }
                     ui.add_space(6.0);
                     ui.add(Label::new(
-                        RichText::new("Library folder (empty = root)").size(10.5).color(DIM),
+                        RichText::new("Library folder (empty = root)").size(10.5).color(pal().dim),
                     ));
                     ui.add(
                         TextEdit::singleline(&mut state.folder)
@@ -5046,11 +5136,11 @@ impl SoundyApp {
                                 RichText::new(format!("{}%", (state.gain * 100.0).round() as i32))
                                     .size(11.5)
                                     .strong()
-                                    .color(AMBER),
+                                    .color(pal().amber),
                             );
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(Label::new(
-                                    RichText::new("Default volume").size(11.0).color(DIM),
+                                    RichText::new("Default volume").size(11.0).color(pal().dim),
                                 ));
                             });
                         });
@@ -5062,7 +5152,7 @@ impl SoundyApp {
                         &mut state.gain,
                         0.0..=theme::TRACK_GAIN_MAX,
                         Some(1.0),
-                        AMBER,
+                        pal().amber,
                         vol_w,
                         28.0,
                     );
@@ -5072,20 +5162,20 @@ impl SoundyApp {
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new("Fade in").size(11.0).color(DIM)));
+                        ui.add(Label::new(RichText::new("Fade in").size(11.0).color(pal().dim)));
                         ui.add(Slider::new(&mut state.fade_in, 0.0..=5.0).suffix("s").fixed_decimals(2));
                     });
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new("Fade out").size(11.0).color(DIM)));
+                        ui.add(Label::new(RichText::new("Fade out").size(11.0).color(pal().dim)));
                         ui.add(Slider::new(&mut state.fade_out, 0.0..=8.0).suffix("s").fixed_decimals(2));
                     });
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new("Start delay").size(11.0).color(DIM)));
+                        ui.add(Label::new(RichText::new("Start delay").size(11.0).color(pal().dim)));
                         ui.add(Slider::new(&mut state.delay_secs, 0.0..=15.0).suffix("s").fixed_decimals(1));
                     });
                     ui.add_space(6.0);
                     ui.add(Label::new(
-                        RichText::new("Auto-ducking").size(10.5).color(DIM),
+                        RichText::new("Auto-ducking").size(10.5).color(pal().dim),
                     ));
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut state.duck_role, DuckRole::Normal, "Normal");
@@ -5104,7 +5194,7 @@ impl SoundyApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add(Label::new(
-                                RichText::new("Duck music beds to").size(11.0).color(DIM),
+                                RichText::new("Duck music beds to").size(11.0).color(pal().dim),
                             ));
                             let mut pct = (state.duck_depth * 100.0).round();
                             if ui
@@ -5128,7 +5218,7 @@ impl SoundyApp {
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Category:").size(10.5).color(DIM));
+                        ui.label(RichText::new("Category:").size(10.5).color(pal().dim));
                         for (cat, lbl) in [
                             (PadCategory::Default, "None"),
                             (PadCategory::Music, "Music"),
@@ -5141,7 +5231,7 @@ impl SoundyApp {
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Pad color:").size(10.5).color(DIM));
+                        ui.label(RichText::new("Pad color:").size(10.5).color(pal().dim));
                         if ui.selectable_label(state.color.is_none(), "Default").clicked() {
                             state.color = None;
                         }
@@ -5153,7 +5243,7 @@ impl SoundyApp {
                             ([0xef, 0x44, 0x44], "Red"),
                         ] {
                             let is_sel = state.color == Some(rgb);
-                            let swatch = Button::new(RichText::new(name).size(10.5).color(TEXT))
+                            let swatch = Button::new(RichText::new(name).size(10.5).color(pal().text))
                                 .fill(Color32::from_rgb(rgb[0] / 3, rgb[1] / 3, rgb[2] / 3))
                                 .stroke(Stroke::new(
                                     if is_sel { 2.0 } else { 1.0 },
@@ -5169,7 +5259,7 @@ impl SoundyApp {
                     if !scenes_snapshot.is_empty() {
                         ui.add_space(8.0);
                         ui.add(Label::new(
-                            RichText::new("Included in scenes").size(10.5).color(DIM),
+                            RichText::new("Included in scenes").size(10.5).color(pal().dim),
                         ));
                         ScrollArea::vertical()
                             .id_salt("edit_sound_scenes")
@@ -5262,7 +5352,7 @@ impl SoundyApp {
         let modal = egui::Modal::new(egui::Id::unique("confirm_delete_track")).show(ctx, |ui| {
             ui.set_width(modal_w);
             ui.add(Label::new(
-                RichText::new("Delete sound file?").size(15.0).strong().color(TEXT),
+                RichText::new("Delete sound file?").size(15.0).strong().color(pal().text),
             ));
             ui.add_space(6.0);
             ui.add(
@@ -5272,7 +5362,7 @@ impl SoundyApp {
                         track.name, track.rel
                     ))
                     .size(12.0)
-                    .color(DIM),
+                    .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -5322,7 +5412,7 @@ impl SoundyApp {
                     RichText::new("Connect Phone via Bluetooth")
                         .size(16.0)
                         .strong()
-                        .color(TEXT),
+                        .color(pal().text),
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(small_button("Rescan")).clicked() {
@@ -5334,10 +5424,10 @@ impl SoundyApp {
             ui.add(
                 Label::new(
                     RichText::new(
-                        "Connect your Android phone directly over Classic Bluetooth (RFCOMM) — no Wi-Fi router, no hotspot, and no USB cable required.",
+                        "Connect your Android phone directly over Classic Bluetooth (RFCOMM) â€” no Wi-Fi router, no hotspot, and no USB cable required.",
                     )
                     .size(11.5)
-                    .color(DIM),
+                    .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -5349,7 +5439,7 @@ impl SoundyApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     Frame::new()
-                        .fill(PANEL2)
+                        .fill(pal().panel2)
                         .stroke(Stroke::new(
                             1.0,
                             if summary.connected_clients > 0 || summary.radio_ready {
@@ -5383,7 +5473,7 @@ impl SoundyApp {
                             );
                             if let Some(note) = &summary.note {
                                 ui.add_space(4.0);
-                                ui.add(Label::new(RichText::new(note).size(10.5).color(DIM)).wrap());
+                                ui.add(Label::new(RichText::new(note).size(10.5).color(pal().dim)).wrap());
                             }
                         });
 
@@ -5392,7 +5482,7 @@ impl SoundyApp {
                         RichText::new(format!("PAIRED PHONES ({})", summary.paired_devices.len()))
                             .size(10.5)
                             .strong()
-                            .color(DIM),
+                            .color(pal().dim),
                     );
                     ui.add_space(4.0);
                     if summary.paired_devices.is_empty() {
@@ -5401,13 +5491,13 @@ impl SoundyApp {
                                 "No paired Bluetooth devices found. Pair your phone once in Windows Settings -> Bluetooth & devices, then open Soundy Mixer on Android and tap Bluetooth.",
                             )
                             .size(11.0)
-                            .color(DIM2),
+                            .color(pal().dim2),
                         );
                     } else {
                         for dev in &summary.paired_devices {
                             Frame::new()
-                                .fill(PANEL2)
-                                .stroke(Stroke::new(1.0, LINE))
+                                .fill(pal().panel2)
+                                .stroke(Stroke::new(1.0, pal().line))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
@@ -5417,13 +5507,13 @@ impl SoundyApp {
                                             RichText::new(&dev.name)
                                                 .size(11.5)
                                                 .strong()
-                                                .color(TEXT),
+                                                .color(pal().text),
                                         );
                                         ui.label(
                                             RichText::new(&dev.address)
                                                 .monospace()
                                                 .size(10.5)
-                                                .color(DIM2),
+                                                .color(pal().dim2),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if dev.connected {
@@ -5447,7 +5537,7 @@ impl SoundyApp {
                             RichText::new("BLUETOOTH TETHERING (PAN) NETWORK")
                                 .size(10.5)
                                 .strong()
-                                .color(AMBER),
+                                .color(pal().amber),
                         );
                         ui.add_space(4.0);
                         for addr in pan_addrs {
@@ -5455,7 +5545,7 @@ impl SoundyApp {
                                 RichText::new(format!("{}  ({})", addr.url, addr.name))
                                     .monospace()
                                     .size(11.0)
-                                    .color(TEXT),
+                                    .color(pal().text),
                             );
                         }
                     }
@@ -5518,7 +5608,7 @@ impl SoundyApp {
                                 RichText::new("Connect phone over USB")
                                     .size(16.0)
                                     .strong()
-                                    .color(TEXT),
+                                    .color(pal().text),
                             )
                             .truncate(),
                         );
@@ -5532,7 +5622,7 @@ impl SoundyApp {
                         "Works either with USB Tethering / USB MIDI (no Developer Options required) or ADB Reverse Tunnel.",
                     )
                     .size(11.5)
-                    .color(DIM),
+                    .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -5547,14 +5637,14 @@ impl SoundyApp {
                         RichText::new("Option 1: USB Tethering & USB MIDI (No Developer Options)")
                             .size(11.5)
                             .strong()
-                            .color(AMBER),
+                            .color(pal().amber),
                     ));
                     ui.add_space(4.0);
                     Frame::new()
-                        .fill(PANEL2)
+                        .fill(pal().panel2)
                         .stroke(Stroke::new(
                             1.0,
-                            if !tether_addrs.is_empty() { GREEN } else { LINE },
+                            if !tether_addrs.is_empty() { GREEN } else { pal().line },
                         ))
                         .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                         .inner_margin(Margin::same(10))
@@ -5579,7 +5669,7 @@ impl SoundyApp {
                                                         RichText::new(format!("{}  ({})", addr.url, addr.name))
                                                             .monospace()
                                                             .size(11.0)
-                                                            .color(TEXT),
+                                                            .color(pal().text),
                                                     )
                                                     .truncate(),
                                                 );
@@ -5594,7 +5684,7 @@ impl SoundyApp {
                                             "In the Android app tap \"Find on Wi-Fi\", or open the WebUI URL in any phone browser.",
                                         )
                                         .size(10.5)
-                                        .color(DIM),
+                                        .color(pal().dim),
                                     )
                                     .wrap(),
                                 );
@@ -5605,7 +5695,7 @@ impl SoundyApp {
                                             "No USB Tethering adapter detected yet. Plug in your cable, then enable Settings -> Hotspot & tethering -> USB tethering on your phone.",
                                         )
                                         .size(11.0)
-                                        .color(DIM),
+                                        .color(pal().dim),
                                     )
                                     .wrap(),
                                 );
@@ -5616,7 +5706,7 @@ impl SoundyApp {
                             let midi_col = if midi_summary.active_device.is_some() {
                                 GREEN
                             } else {
-                                DIM2
+                                pal().dim2
                             };
                             let midi_title = midi_summary
                                 .active_device
@@ -5650,7 +5740,7 @@ impl SoundyApp {
                                         "Supports MIDI controllers & Android USB MIDI apps (CC 7 Master, CC 16-23 Live Faders, Notes 0-63 Pads, 126 Next Scene, 127 Panic) + Soundy SysEx.",
                                     )
                                     .size(10.0)
-                                    .color(DIM2),
+                                    .color(pal().dim2),
                                 )
                                 .wrap(),
                             );
@@ -5661,7 +5751,7 @@ impl SoundyApp {
                         RichText::new("Option 2: ADB USB Tunnel (Developer Options -> USB Debugging)")
                             .size(11.5)
                             .strong()
-                            .color(DIM),
+                            .color(pal().dim),
                     ));
                     ui.add_space(4.0);
 
@@ -5672,8 +5762,8 @@ impl SoundyApp {
 
                     if snap.adb_path.is_none() {
                         Frame::new()
-                            .fill(PANEL2)
-                            .stroke(Stroke::new(1.0, LINE))
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
                             .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
@@ -5683,7 +5773,7 @@ impl SoundyApp {
                                         RichText::new("ADB (adb.exe) was not found automatically.")
                                             .size(12.0)
                                             .strong()
-                                            .color(AMBER),
+                                            .color(pal().amber),
                                     )
                                     .wrap(),
                                 );
@@ -5694,15 +5784,15 @@ impl SoundyApp {
                                             "Place adb.exe (Android Platform-Tools) next to soundy-desktop.exe, on PATH, or set SOUNDY_ADB. Alternatively, turn on USB Tethering on the phone and open any address below in your phone browser or app.",
                                         )
                                         .size(11.0)
-                                        .color(DIM),
+                                        .color(pal().dim),
                                     )
                                     .wrap(),
                                 );
                             });
                     } else if snap.devices.is_empty() {
                         Frame::new()
-                            .fill(PANEL2)
-                            .stroke(Stroke::new(1.0, LINE))
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
                             .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                             .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
@@ -5710,7 +5800,7 @@ impl SoundyApp {
                                 ui.add(Label::new(
                                     RichText::new("No USB Android devices detected yet.")
                                         .size(12.0)
-                                        .color(TEXT),
+                                        .color(pal().text),
                                 ));
                                 ui.add(
                                     Label::new(
@@ -5718,7 +5808,7 @@ impl SoundyApp {
                                             "Plug in the phone via USB, enable Developer Options -> USB Debugging, and click Refresh.",
                                         )
                                         .size(11.0)
-                                        .color(DIM),
+                                        .color(pal().dim),
                                     )
                                     .wrap(),
                                 );
@@ -5726,10 +5816,10 @@ impl SoundyApp {
                     } else {
                         for dev in &snap.devices {
                             Frame::new()
-                                .fill(PANEL2)
+                                .fill(pal().panel2)
                                 .stroke(Stroke::new(
                                     1.0,
-                                    if dev.reversed { GREEN } else { LINE },
+                                    if dev.reversed { GREEN } else { pal().line },
                                 ))
                                 .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                                 .inner_margin(Margin::same(10))
@@ -5743,17 +5833,17 @@ impl SoundyApp {
                                         };
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             let (tag, col) = if dev.state != "device" {
-                                                (dev.state.as_str(), AMBER)
+                                                (dev.state.as_str(), pal().amber)
                                             } else if dev.reversed {
                                                 ("USB TUNNEL ACTIVE", GREEN)
                                             } else {
-                                                ("READY", DIM)
+                                                ("READY", pal().dim)
                                             };
                                             ui.add(Label::new(RichText::new(tag).size(10.0).strong().color(col)));
                                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                                 ui.add(
                                                     Label::new(
-                                                        RichText::new(label).size(12.5).strong().color(TEXT),
+                                                        RichText::new(label).size(12.5).strong().color(pal().text),
                                                     )
                                                     .truncate(),
                                                 );
@@ -5766,7 +5856,7 @@ impl SoundyApp {
                                             Label::new(
                                                 RichText::new("Tap \"Allow USB debugging\" on the phone screen, then click Refresh.")
                                                     .size(11.0)
-                                                    .color(AMBER),
+                                                    .color(pal().amber),
                                             )
                                             .wrap(),
                                         );
@@ -5799,7 +5889,7 @@ impl SoundyApp {
                         ui.add(Label::new(
                             RichText::new("USB Tethering / Local WebUI addresses (no ADB needed):")
                                 .size(10.5)
-                                .color(DIM),
+                                .color(pal().dim),
                         ));
                         ui.add_space(4.0);
                         for addr in addrs.iter().take(4) {
@@ -5814,7 +5904,7 @@ impl SoundyApp {
                                                 RichText::new(format!("{}  -  {}", addr.url, addr.name))
                                                     .monospace()
                                                     .size(10.5)
-                                                    .color(TEXT),
+                                                    .color(pal().text),
                                             )
                                             .truncate(),
                                         );
@@ -5836,7 +5926,7 @@ impl SoundyApp {
                             Label::new(
                                 RichText::new("Phone app: tap \"USB\" or \"Find on Wi-Fi\"")
                                     .size(10.5)
-                                    .color(DIM2),
+                                    .color(pal().dim2),
                             )
                             .truncate(),
                         );
@@ -5894,7 +5984,7 @@ impl SoundyApp {
                 RichText::new("Connect a phone (WebUI or App)")
                     .size(16.0)
                     .strong()
-                    .color(TEXT),
+                    .color(pal().text),
             ));
             ui.add_space(6.0);
             ui.add(
@@ -5903,7 +5993,7 @@ impl SoundyApp {
                         "Scan the Mixer WebUI QR to control Soundy in any phone browser (iOS/Android, no install needed), or connect using the native Android app over Wi-Fi or USB.",
                     )
                     .size(11.5)
-                    .color(DIM),
+                    .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -5921,7 +6011,7 @@ impl SoundyApp {
                                 draw_qr(ui, &webui_url, 172.0);
                                 ui.add_space(3.0);
                                 ui.add(Label::new(
-                                    RichText::new("Browser WebUI (/mixer)").size(10.5).strong().color(AMBER),
+                                    RichText::new("Browser WebUI (/mixer)").size(10.5).strong().color(pal().amber),
                                 ));
                             });
                             if let Some(app_url) = &pairing.app_url {
@@ -5930,7 +6020,7 @@ impl SoundyApp {
                                     draw_qr(ui, app_url, 172.0);
                                     ui.add_space(3.0);
                                     ui.add(Label::new(
-                                        RichText::new("Android app (.apk)").size(10.5).color(DIM),
+                                        RichText::new("Android app (.apk)").size(10.5).color(pal().dim),
                                     ));
                                 });
                             }
@@ -5941,7 +6031,7 @@ impl SoundyApp {
                                 RichText::new(format!("WebUI:  {webui_url}"))
                                     .monospace()
                                     .size(11.0)
-                                    .color(TEXT),
+                                    .color(pal().text),
                             )
                             .wrap(),
                         );
@@ -5950,7 +6040,7 @@ impl SoundyApp {
                                 RichText::new(format!("Server: {server_url}"))
                                     .monospace()
                                     .size(10.5)
-                                    .color(DIM),
+                                    .color(pal().dim),
                             )
                             .wrap(),
                         );
@@ -5962,7 +6052,7 @@ impl SoundyApp {
                                 if mixers == 1 { "" } else { "s" }
                             ))
                             .size(10.5)
-                            .color(DIM),
+                            .color(pal().dim),
                         ));
                         let pin_status = if self.prefs.pairing_pin.trim().is_empty() {
                             "PIN: None (open)"
@@ -5975,9 +6065,9 @@ impl SoundyApp {
                             MixerPermission::ReadOnly => "Read-Only",
                         };
                         ui.add(Label::new(
-                            RichText::new(format!("Security: {pin_status}  •  Role: {perm_label}"))
+                            RichText::new(format!("Security: {pin_status}  â€¢  Role: {perm_label}"))
                                 .size(10.5)
-                                .color(AMBER),
+                                .color(pal().amber),
                         ));
                     });
                 ui.add_space(10.0);
@@ -6018,7 +6108,7 @@ impl SoundyApp {
                 });
             } else {
                 ui.add(Label::new(
-                    RichText::new("Loading pairing code...").size(12.0).color(DIM),
+                    RichText::new("Loading pairing code...").size(12.0).color(pal().dim),
                 ));
                 ui.add_space(8.0);
                 if ui.add(small_button("Close")).clicked() {
@@ -6057,7 +6147,7 @@ impl SoundyApp {
                 RichText::new("Phone Access & Pairing PIN")
                     .size(16.0)
                     .strong()
-                    .color(TEXT),
+                    .color(pal().text),
             ));
             ui.add_space(6.0);
             ui.add(
@@ -6066,7 +6156,7 @@ impl SoundyApp {
                         "Optionally protect WebUI/phone connections with a PIN (automatically included in pairing QR codes) and restrict what connected phones can do.",
                     )
                     .size(11.5)
-                    .color(DIM),
+                    .color(pal().dim),
                 )
                 .wrap(),
             );
@@ -6074,7 +6164,7 @@ impl SoundyApp {
             ui.add(Label::new(
                 RichText::new("Pairing PIN (leave empty to allow open LAN/USB pairing)")
                     .size(10.5)
-                    .color(DIM),
+                    .color(pal().dim),
             ));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -6095,7 +6185,7 @@ impl SoundyApp {
             });
             ui.add_space(10.0);
             ui.add(Label::new(
-                RichText::new("Remote mixer permissions").size(10.5).color(DIM),
+                RichText::new("Remote mixer permissions").size(10.5).color(pal().dim),
             ));
             ui.add_space(4.0);
             ui.selectable_value(
@@ -6106,7 +6196,7 @@ impl SoundyApp {
             ui.selectable_value(
                 &mut state.permission,
                 MixerPermission::MixerOnly,
-                "Mixer Only (adjust faders, mute, stop/seek — cannot trigger pads or scenes)",
+                "Mixer Only (adjust faders, mute, stop/seek â€” cannot trigger pads or scenes)",
             );
             ui.selectable_value(
                 &mut state.permission,
@@ -6182,7 +6272,7 @@ impl SoundyApp {
                             RichText::new("Soundy Updates")
                                 .size(16.0)
                                 .strong()
-                                .color(TEXT),
+                                .color(pal().text),
                         ));
                     });
                 });
@@ -6191,7 +6281,7 @@ impl SoundyApp {
             ui.add(Label::new(
                 RichText::new(format!("Installed version: v{}", env!("CARGO_PKG_VERSION")))
                     .size(11.5)
-                    .color(DIM),
+                    .color(pal().dim),
             ));
             ui.add_space(8.0);
 
@@ -6209,7 +6299,7 @@ impl SoundyApp {
                 } else {
                     0.0
                 };
-                ui.add(Label::new(RichText::new(stage).size(12.0).color(AMBER)));
+                ui.add(Label::new(RichText::new(stage).size(12.0).color(pal().amber)));
                 ui.add_space(6.0);
                 let label = if total > 0 {
                     format!(
@@ -6227,7 +6317,7 @@ impl SoundyApp {
                 ui.add(Label::new(
                     RichText::new("Checking GitHub Releases for the latest version...")
                         .size(12.0)
-                        .color(DIM),
+                        .color(pal().dim),
                 ));
                 ui.add_space(10.0);
             } else if let Some(info) = &check {
@@ -6255,7 +6345,7 @@ impl SoundyApp {
                         .max_height((modal_h - 210.0).clamp(80.0, 220.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.add(Label::new(RichText::new(info.notes.trim()).size(11.0).color(DIM)).wrap());
+                            ui.add(Label::new(RichText::new(info.notes.trim()).size(11.0).color(pal().dim)).wrap());
                         });
                 }
                 if info.android_url.is_some() && info.update_available {
@@ -6351,7 +6441,7 @@ impl SoundyApp {
                             RichText::new("Audio routing & fades")
                                 .size(16.0)
                                 .strong()
-                                .color(TEXT),
+                                .color(pal().text),
                         ));
                     });
                 });
@@ -6364,7 +6454,7 @@ impl SoundyApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(Label::new(
-                            RichText::new("Main Show Output").size(11.0).strong().color(DIM),
+                            RichText::new("Main Show Output").size(11.0).strong().color(pal().dim),
                         ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(small_button("Test Main")).clicked() {
@@ -6372,9 +6462,9 @@ impl SoundyApp {
                             }
                             if main_rate > 0 {
                                 ui.add(Label::new(
-                                    RichText::new(format!("{main_rate} Hz · {main_ch} ch"))
+                                    RichText::new(format!("{main_rate} Hz Â· {main_ch} ch"))
                                         .size(10.0)
-                                        .color(DIM2),
+                                        .color(pal().dim2),
                                 ));
                             }
                         });
@@ -6395,7 +6485,7 @@ impl SoundyApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.add(Label::new(
-                            RichText::new("Headphone Preview Cue (PFL)").size(11.0).strong().color(DIM),
+                            RichText::new("Headphone Preview Cue (PFL)").size(11.0).strong().color(pal().dim),
                         ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(small_button("Test PFL")).clicked() {
@@ -6403,9 +6493,9 @@ impl SoundyApp {
                             }
                             if cue_rate > 0 {
                                 ui.add(Label::new(
-                                    RichText::new(format!("{cue_rate} Hz · {cue_ch} ch"))
+                                    RichText::new(format!("{cue_rate} Hz Â· {cue_ch} ch"))
                                         .size(10.0)
-                                        .color(DIM2),
+                                        .color(pal().dim2),
                                 ));
                             }
                         });
@@ -6428,7 +6518,7 @@ impl SoundyApp {
                         Label::new(
                             RichText::new("Right-click any pad -> Preview in headphones (PFL) to audition sounds privately without affecting the live mix.")
                                 .size(11.0)
-                                .color(DIM2),
+                                .color(pal().dim2),
                         )
                         .wrap(),
                     );
@@ -6439,11 +6529,11 @@ impl SoundyApp {
                     ui.separator();
                     ui.add_space(8.0);
                     ui.add(Label::new(
-                        RichText::new("Global Fade Durations").size(11.0).strong().color(DIM),
+                        RichText::new("Global Fade Durations").size(11.0).strong().color(pal().dim),
                     ));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new("Stop All fade").size(11.0).color(DIM)));
+                        ui.add(Label::new(RichText::new("Stop All fade").size(11.0).color(pal().dim)));
                         ui.add(
                             Slider::new(&mut state.stop_all_fade, 0.0..=5.0)
                                 .suffix("s")
@@ -6451,7 +6541,7 @@ impl SoundyApp {
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new("Panic (Esc) fade").size(11.0).color(DIM)));
+                        ui.add(Label::new(RichText::new("Panic (Esc) fade").size(11.0).color(pal().dim)));
                         ui.add(
                             Slider::new(&mut state.panic_fade, 0.0..=8.0)
                                 .suffix("s")
@@ -6459,7 +6549,7 @@ impl SoundyApp {
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new("Crossfade duration").size(11.0).color(DIM)));
+                        ui.add(Label::new(RichText::new("Crossfade duration").size(11.0).color(pal().dim)));
                         ui.add(
                             Slider::new(&mut state.crossfade_secs, 0.1..=10.0)
                                 .suffix("s")
@@ -6574,7 +6664,7 @@ impl SoundyApp {
                             RichText::new("Audio Diagnostics & Library Integrity")
                                 .size(15.5)
                                 .strong()
-                                .color(TEXT),
+                                .color(pal().text),
                         ));
                     });
                 });
@@ -6587,31 +6677,31 @@ impl SoundyApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     Frame::new()
-                        .fill(PANEL2)
-                        .stroke(Stroke::new(1.0, LINE))
+                        .fill(pal().panel2)
+                        .stroke(Stroke::new(1.0, pal().line))
                         .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.add(Label::new(
-                                RichText::new("LIVE ENGINE HEALTH").size(10.5).strong().color(DIM),
+                                RichText::new("LIVE ENGINE HEALTH").size(10.5).strong().color(pal().dim),
                             ));
                             ui.add_space(4.0);
                             Grid::new("diag_grid")
                                 .num_columns(2)
                                 .spacing([16.0, 4.0])
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("Main Output:").size(11.0).color(DIM));
+                                    ui.label(RichText::new("Main Output:").size(11.0).color(pal().dim));
                                     ui.label(
                                         RichText::new(format!(
                                             "{main_dev} ({} Hz, {} ch)",
                                             telem.main_sample_rate, telem.main_channels
                                         ))
                                         .size(11.0)
-                                        .color(TEXT),
+                                        .color(pal().text),
                                     );
                                     ui.end_row();
-                                    ui.label(RichText::new("PFL Cue Out:").size(11.0).color(DIM));
+                                    ui.label(RichText::new("PFL Cue Out:").size(11.0).color(pal().dim));
                                     ui.label(
                                         RichText::new(if telem.cue_sample_rate > 0 {
                                             format!(
@@ -6622,36 +6712,36 @@ impl SoundyApp {
                                             cue_dev
                                         })
                                         .size(11.0)
-                                        .color(TEXT),
+                                        .color(pal().text),
                                     );
                                     ui.end_row();
-                                    ui.label(RichText::new("Voices / Clips:").size(11.0).color(DIM));
+                                    ui.label(RichText::new("Voices / Clips:").size(11.0).color(pal().dim));
                                     ui.label(
                                         RichText::new(format!(
                                             "{} active, {} fading  |  {} clip event(s)",
                                             telem.active_voices, telem.dying_voices, telem.clip_count
                                         ))
                                         .size(11.0)
-                                        .color(if telem.clip_count > 0 { AMBER } else { TEXT }),
+                                        .color(if telem.clip_count > 0 { pal().amber } else { pal().text }),
                                     );
                                     ui.end_row();
-                                    ui.label(RichText::new("Mix Tick Latency:").size(11.0).color(DIM));
+                                    ui.label(RichText::new("Mix Tick Latency:").size(11.0).color(pal().dim));
                                     ui.label(
                                         RichText::new(format!(
                                             "{:.2} ms avg  |  {:.2} ms peak",
                                             telem.tick_ms_avg, telem.tick_ms_max
                                         ))
                                         .size(11.0)
-                                        .color(TEXT),
+                                        .color(pal().text),
                                     );
                                     ui.end_row();
-                                    ui.label(RichText::new("Connections:").size(11.0).color(DIM));
+                                    ui.label(RichText::new("Connections:").size(11.0).color(pal().dim));
                                     ui.label(
                                         RichText::new(format!(
                                             "{mixer_clients} remote mixer(s)  |  MIDI: {midi_status}"
                                         ))
                                         .size(11.0)
-                                        .color(TEXT),
+                                        .color(pal().text),
                                     );
                                     ui.end_row();
                                 });
@@ -6663,7 +6753,7 @@ impl SoundyApp {
                             RichText::new(format!("LIBRARY INTEGRITY ({})", issues.len()))
                                 .size(10.5)
                                 .strong()
-                                .color(DIM),
+                                .color(pal().dim),
                         ));
                         if issues.iter().any(|i| i.fix_clean_scene_refs) {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6683,16 +6773,16 @@ impl SoundyApp {
                     } else {
                         for issue in &issues {
                             Frame::new()
-                                .fill(PANEL2)
-                                .stroke(Stroke::new(1.0, LINE))
+                                .fill(pal().panel2)
+                                .stroke(Stroke::new(1.0, pal().line))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     let sev_col = match issue.severity {
                                         "ERR" => RED_SOFT,
-                                        "HOT" => AMBER,
-                                        _ => AMBER_HOVER,
+                                        "HOT" => pal().amber,
+                                        _ => pal().amber_hover,
                                     };
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -6702,11 +6792,11 @@ impl SoundyApp {
                                                 .color(sev_col),
                                         );
                                         ui.label(
-                                            RichText::new(&issue.title).size(11.0).strong().color(TEXT),
+                                            RichText::new(&issue.title).size(11.0).strong().color(pal().text),
                                         );
                                     });
                                     ui.add(
-                                        Label::new(RichText::new(&issue.detail).size(10.5).color(DIM))
+                                        Label::new(RichText::new(&issue.detail).size(10.5).color(pal().dim))
                                             .wrap(),
                                     );
                                 });
@@ -6716,21 +6806,21 @@ impl SoundyApp {
 
                     ui.add_space(10.0);
                     ui.add(Label::new(
-                        RichText::new("RECENT EVENT LOG").size(10.5).strong().color(DIM),
+                        RichText::new("RECENT EVENT LOG").size(10.5).strong().color(pal().dim),
                     ));
                     ui.add_space(4.0);
                     Frame::new()
-                        .fill(INPUT_BG)
-                        .stroke(Stroke::new(1.0, LINE))
+                        .fill(pal().input_bg)
+                        .stroke(Stroke::new(1.0, pal().line))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             if self.logs.is_empty() {
-                                ui.label(RichText::new("No events recorded yet.").size(10.5).color(DIM2));
+                                ui.label(RichText::new("No events recorded yet.").size(10.5).color(pal().dim2));
                             } else {
                                 for line in self.logs.iter().rev().take(40) {
-                                    ui.add(Label::new(RichText::new(line).size(10.5).color(DIM)).wrap());
+                                    ui.add(Label::new(RichText::new(line).size(10.5).color(pal().dim)).wrap());
                                 }
                             }
                         });
@@ -6762,8 +6852,8 @@ impl SoundyApp {
         let full = ui.available_size();
         let inner = Vec2::new((full.x - 20.0).max(260.0), (full.y - 20.0).max(160.0));
         Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal().panel)
+            .stroke(Stroke::new(1.0, pal().line))
             .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -6772,7 +6862,7 @@ impl SoundyApp {
 
                 ui.horizontal(|ui| {
                     ui.add(Label::new(
-                        RichText::new("SHOW SCRIPT & PDF").size(10.5).strong().color(DIM),
+                        RichText::new("SHOW SCRIPT & PDF").size(10.5).strong().color(pal().dim),
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(small_button("Close")).clicked() {
@@ -6847,15 +6937,15 @@ impl SoundyApp {
                                 ui.label(
                                     RichText::new("No script cues yet. Click + Cue to build your numbered run-of-show cue list.")
                                         .size(11.0)
-                                        .color(DIM2),
+                                        .color(pal().dim2),
                                 );
                             }
                             let total_cues = self.cues.len();
                             for (i, cue) in self.cues.iter().enumerate() {
                                 let is_cur = active_cue == Some(i);
                                 Frame::new()
-                                    .fill(if is_cur { AMBER_ROW_BG } else { PANEL2 })
-                                    .stroke(Stroke::new(1.0, if is_cur { AMBER_ROW_BORDER } else { LINE }))
+                                    .fill(if is_cur { pal().amber_row_bg } else { pal().panel2 })
+                                    .stroke(Stroke::new(1.0, if is_cur { pal().amber_row_border } else { pal().line }))
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
@@ -6865,14 +6955,14 @@ impl SoundyApp {
                                                 RichText::new(&cue.cue_number)
                                                     .size(10.5)
                                                     .strong()
-                                                    .color(AMBER),
+                                                    .color(pal().amber),
                                             );
                                             ui.add(
                                                 Label::new(
                                                     RichText::new(&cue.title)
                                                         .size(11.5)
                                                         .strong()
-                                                        .color(TEXT),
+                                                        .color(pal().text),
                                                 )
                                                 .truncate(),
                                             );
@@ -6899,13 +6989,13 @@ impl SoundyApp {
                                         if !cue.note.is_empty() || cue.pdf_page.is_some() || cue.crossfade {
                                             ui.horizontal_wrapped(|ui| {
                                                 if cue.crossfade {
-                                                    ui.label(RichText::new("X-FADE").size(9.5).strong().color(AMBER));
+                                                    ui.label(RichText::new("X-FADE").size(9.5).strong().color(pal().amber));
                                                 }
                                                 if let Some(p) = cue.pdf_page {
                                                     ui.label(RichText::new(format!("PDF p.{p}")).size(9.5).color(GREEN));
                                                 }
                                                 if !cue.note.is_empty() {
-                                                    ui.label(RichText::new(&cue.note).size(10.5).color(DIM));
+                                                    ui.label(RichText::new(&cue.note).size(10.5).color(pal().dim));
                                                 }
                                             });
                                         }
@@ -6975,7 +7065,7 @@ impl SoundyApp {
                             ui.label(
                                 RichText::new(format!("/ {}", self.pdf.total_pages.max(1)))
                                     .size(10.5)
-                                    .color(DIM),
+                                    .color(pal().dim),
                             );
                             if ui
                                 .add_enabled(
@@ -6991,7 +7081,7 @@ impl SoundyApp {
                             if ui.add(small_button("-")).clicked() {
                                 self.pdf.set_zoom(self.pdf.zoom_pct.saturating_sub(15), ctx);
                             }
-                            ui.label(RichText::new(format!("{}%", self.pdf.zoom_pct)).size(10.0).color(DIM2));
+                            ui.label(RichText::new(format!("{}%", self.pdf.zoom_pct)).size(10.0).color(pal().dim2));
                             if ui.add(small_button("+")).clicked() {
                                 self.pdf.set_zoom(self.pdf.zoom_pct.saturating_add(15), ctx);
                             }
@@ -7007,7 +7097,7 @@ impl SoundyApp {
                             if let Some(err) = &self.pdf.error {
                                 ui.label(RichText::new(err).size(11.0).color(RED_SOFT));
                             } else if self.pdf.loading && self.pdf.texture.is_none() {
-                                ui.label(RichText::new("Rendering PDF page...").size(11.0).color(AMBER));
+                                ui.label(RichText::new("Rendering PDF page...").size(11.0).color(pal().amber));
                             } else if let Some(tex) = &self.pdf.texture {
                                 let avail_w = (ui.available_width() - 6.0).max(160.0);
                                 let tex_size = tex.resolution_vec2();
@@ -7020,7 +7110,7 @@ impl SoundyApp {
                                 ui.label(
                                     RichText::new("Load a show script or cue sheet PDF to read alongside your pads.")
                                         .size(11.0)
-                                        .color(DIM2),
+                                        .color(pal().dim2),
                                 );
                             }
                         });
@@ -7042,13 +7132,13 @@ impl SoundyApp {
                 RichText::new(if state.edit_index.is_some() { "Edit Script Cue" } else { "New Script Cue" })
                     .size(15.5)
                     .strong()
-                    .color(TEXT),
+                    .color(pal().text),
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Cue #").size(11.0).color(DIM));
+                ui.label(RichText::new("Cue #").size(11.0).color(pal().dim));
                 ui.add(TextEdit::singleline(&mut state.cue_number).desired_width(64.0));
-                ui.label(RichText::new("Title").size(11.0).color(DIM));
+                ui.label(RichText::new("Title").size(11.0).color(pal().dim));
                 let title_resp = ui.add(
                     TextEdit::singleline(&mut state.title)
                         .hint_text("e.g. Opening Blackout")
@@ -7060,14 +7150,14 @@ impl SoundyApp {
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Script / Operator Note").size(11.0).color(DIM));
+            ui.label(RichText::new("Script / Operator Note").size(11.0).color(pal().dim));
             ui.add(
                 TextEdit::multiline(&mut state.note)
                     .desired_rows(2)
                     .desired_width(ui.available_width()),
             );
             ui.add_space(6.0);
-            ui.label(RichText::new("Target Scene (optional)").size(11.0).color(DIM));
+            ui.label(RichText::new("Target Scene (optional)").size(11.0).color(pal().dim));
             let scene_lbl = state
                 .scene_id
                 .as_ref()
@@ -7083,7 +7173,7 @@ impl SoundyApp {
                     }
                 });
             ui.add_space(6.0);
-            ui.label(RichText::new("Trigger Sound (optional)").size(11.0).color(DIM));
+            ui.label(RichText::new("Trigger Sound (optional)").size(11.0).color(pal().dim));
             let track_lbl = state
                 .track_id
                 .as_ref()
@@ -7102,7 +7192,7 @@ impl SoundyApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut state.crossfade, "Crossfade active audio");
                 ui.add_space(12.0);
-                ui.label(RichText::new("Jump PDF to page:").size(11.0).color(DIM));
+                ui.label(RichText::new("Jump PDF to page:").size(11.0).color(pal().dim));
                 ui.add(TextEdit::singleline(&mut state.pdf_page_str).desired_width(48.0));
             });
             ui.add_space(10.0);
@@ -7197,7 +7287,7 @@ impl SoundyApp {
             ui.set_max_height(modal_h);
             ui.horizontal(|ui| {
                 ui.add(Label::new(
-                    RichText::new("Keyboard Shortcuts").size(15.5).strong().color(TEXT),
+                    RichText::new("Keyboard Shortcuts").size(15.5).strong().color(pal().text),
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(small_button("Reset defaults")).clicked() {
@@ -7227,14 +7317,14 @@ impl SoundyApp {
                     for (idx, (label, binding)) in entries.into_iter().enumerate() {
                         let is_listening = self.shortcut_listening == Some(idx);
                         Frame::new()
-                            .fill(PANEL2)
-                            .stroke(Stroke::new(1.0, if is_listening { AMBER } else { LINE }))
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, if is_listening { pal().amber } else { pal().line }))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(label).size(11.5).color(TEXT));
+                                    ui.label(RichText::new(label).size(11.5).color(pal().text));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui.add(small_button("Clear")).clicked() {
                                             match idx {
@@ -7477,7 +7567,7 @@ impl SoundyApp {
                     RichText::new("Interactive MIDI Learn & Bindings")
                         .size(15.5)
                         .strong()
-                        .color(TEXT),
+                        .color(pal().text),
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(small_button("Phone MIDI Guide")).clicked() {
@@ -7493,8 +7583,8 @@ impl SoundyApp {
             ui.add_space(6.0);
 
             Frame::new()
-                .fill(PANEL2)
-                .stroke(Stroke::new(1.0, LINE))
+                .fill(pal().panel2)
+                .stroke(Stroke::new(1.0, pal().line))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -7503,10 +7593,10 @@ impl SoundyApp {
                     ui.label(
                         RichText::new(format!("Device: {dev}  |  Rx {}  Tx {}", summary.rx_count, summary.tx_count))
                             .size(11.0)
-                            .color(if summary.active_device.is_some() { GREEN } else { DIM }),
+                            .color(if summary.active_device.is_some() { GREEN } else { pal().dim }),
                     );
                     if let Some(seen) = &last_seen {
-                        ui.label(RichText::new(format!("Last incoming: {seen}")).size(10.5).color(AMBER));
+                        ui.label(RichText::new(format!("Last incoming: {seen}")).size(10.5).color(pal().amber));
                     }
                     if let Some(learn) = &self.midi_learn_target {
                         ui.label(
@@ -7516,7 +7606,7 @@ impl SoundyApp {
                             ))
                             .size(11.0)
                             .strong()
-                            .color(AMBER),
+                            .color(pal().amber),
                         );
                     }
                 });
@@ -7527,7 +7617,7 @@ impl SoundyApp {
                 .max_height((modal_h - 140.0).max(160.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("GLOBAL CONTROLS").size(10.5).strong().color(DIM));
+                    ui.label(RichText::new("GLOBAL CONTROLS").size(10.5).strong().color(pal().dim));
                     ui.add_space(4.0);
                     let globals = [
                         MidiTarget::MasterGain,
@@ -7553,7 +7643,7 @@ impl SoundyApp {
 
                     if !self.scenes.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new("SCENES").size(10.5).strong().color(DIM));
+                        ui.label(RichText::new("SCENES").size(10.5).strong().color(pal().dim));
                         ui.horizontal_wrapped(|ui| {
                             for sc in &self.scenes {
                                 let tgt = MidiTarget::Scene { id: sc.id.clone() };
@@ -7572,7 +7662,7 @@ impl SoundyApp {
 
                     if !self.library.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new("SOUNDS (PLAY / STOP)").size(10.5).strong().color(DIM));
+                        ui.label(RichText::new("SOUNDS (PLAY / STOP)").size(10.5).strong().color(pal().dim));
                         ui.horizontal_wrapped(|ui| {
                             for tr in self.library.iter().take(36) {
                                 let tgt = MidiTarget::TrackToggle { id: tr.id.clone() };
@@ -7595,7 +7685,7 @@ impl SoundyApp {
                             RichText::new(format!("ACTIVE BINDINGS ({})", self.prefs.midi_bindings.len()))
                                 .size(10.5)
                                 .strong()
-                                .color(DIM),
+                                .color(pal().dim),
                         );
                         if !self.prefs.midi_bindings.is_empty() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7610,7 +7700,7 @@ impl SoundyApp {
                         ui.label(
                             RichText::new("Default MIDI layout active (CC 7 Master, CC 16-23 Faders, Notes 0-63 Pads, 126 Next, 127 Panic).")
                                 .size(10.5)
-                                .color(DIM2),
+                                .color(pal().dim2),
                         );
                     } else {
                         for (i, b) in self.prefs.midi_bindings.iter().enumerate() {
@@ -7619,12 +7709,12 @@ impl SoundyApp {
                                 MidiSourceKind::Note => format!("Ch {} Note {}", b.channel + 1, b.code),
                             };
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(src).monospace().size(11.0).color(AMBER));
-                                ui.label(RichText::new("->").size(11.0).color(DIM2));
+                                ui.label(RichText::new(src).monospace().size(11.0).color(pal().amber));
+                                ui.label(RichText::new("->").size(11.0).color(pal().dim2));
                                 ui.label(
                                     RichText::new(self.midi_target_label(&b.target))
                                         .size(11.0)
-                                        .color(TEXT),
+                                        .color(pal().text),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.add(small_button("Remove")).clicked() {
@@ -7679,7 +7769,7 @@ impl SoundyApp {
                 RichText::new("How to Use MIDI-Only Control on Phone (No Wi-Fi)")
                     .size(15.5)
                     .strong()
-                    .color(TEXT),
+                    .color(pal().text),
             ));
             ui.add_space(8.0);
             ScrollArea::vertical()
@@ -7711,15 +7801,15 @@ impl SoundyApp {
                     ];
                     for (heading, body) in steps {
                         Frame::new()
-                            .fill(PANEL2)
-                            .stroke(Stroke::new(1.0, LINE))
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(heading).size(12.0).strong().color(AMBER));
+                                ui.label(RichText::new(heading).size(12.0).strong().color(pal().amber));
                                 ui.add_space(2.0);
-                                ui.add(Label::new(RichText::new(body).size(11.0).color(TEXT)).wrap());
+                                ui.add(Label::new(RichText::new(body).size(11.0).color(pal().text)).wrap());
                             });
                         ui.add_space(6.0);
                     }
@@ -7739,6 +7829,234 @@ impl SoundyApp {
         }
     }
 
+    fn themes_modal(&mut self, ctx: &egui::Context) {
+        if !self.themes_open {
+            return;
+        }
+        let mut close = false;
+        let mut changed = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 520.0);
+        let modal = egui::Modal::new(egui::Id::unique("themes_studio_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Themes & Custom Colors Studio")
+                        .size(16.0)
+                        .strong()
+                        .color(pal().amber),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "Pick a stage preset or override accent, background, and panel colors. Changes preview live and sync automatically to connected Android & Web mixers.",
+                    )
+                    .size(11.0)
+                    .color(pal().dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            ScrollArea::vertical()
+                .max_height((modal_h - 110.0).max(200.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Stage Presets").size(12.0).strong().color(pal().text));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in ThemePreset::ALL {
+                            let active = self.prefs.theme_preset == preset;
+                            let [ar, ag, ab] = preset.default_accent();
+                            let swatch = Color32::from_rgb(ar, ag, ab);
+                            let [br, bg_c, bb] = preset.default_bg();
+                            let btn_fill = if active { pal().amber_chip_bg } else { pal().btn_bg };
+                            let btn_stroke = if active {
+                                Stroke::new(1.5, pal().amber)
+                            } else {
+                                Stroke::new(1.0, pal().line2)
+                            };
+                            let resp = ui.add(
+                                Button::new(RichText::new(preset.label()).size(11.5).color(pal().text))
+                                    .fill(btn_fill)
+                                    .stroke(btn_stroke)
+                                    .min_size(Vec2::new(148.0, 30.0)),
+                            );
+                            let rect = resp.rect;
+                            let dot_center = egui::pos2(rect.left() + 10.0, rect.center().y);
+                            ui.painter().circle_filled(dot_center, 4.5, swatch);
+                            ui.painter().circle_stroke(
+                                dot_center,
+                                5.5,
+                                Stroke::new(1.0, Color32::from_rgb(br, bg_c, bb)),
+                            );
+                            if resp.clicked() {
+                                self.prefs.theme_preset = preset;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Custom Color Overrides")
+                            .size(12.0)
+                            .strong()
+                            .color(pal().text),
+                    );
+                    ui.add_space(6.0);
+
+                    let preset = self.prefs.theme_preset;
+                    let mut use_accent = self.prefs.custom_accent.is_some();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut use_accent, "Custom Accent").changed() {
+                            self.prefs.custom_accent = if use_accent {
+                                Some(preset.default_accent())
+                            } else {
+                                None
+                            };
+                            changed = true;
+                        }
+                        let mut rgb = self.prefs.custom_accent.unwrap_or_else(|| preset.default_accent());
+                        ui.add_enabled_ui(use_accent, |ui| {
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                self.prefs.custom_accent = Some(rgb);
+                                changed = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal().dim),
+                            );
+                        });
+                    });
+
+                    let mut use_bg = self.prefs.custom_bg.is_some();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut use_bg, "Custom Background").changed() {
+                            self.prefs.custom_bg = if use_bg {
+                                Some(preset.default_bg())
+                            } else {
+                                None
+                            };
+                            changed = true;
+                        }
+                        let mut rgb = self.prefs.custom_bg.unwrap_or_else(|| preset.default_bg());
+                        ui.add_enabled_ui(use_bg, |ui| {
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                self.prefs.custom_bg = Some(rgb);
+                                changed = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal().dim),
+                            );
+                        });
+                    });
+
+                    let mut use_panel = self.prefs.custom_panel.is_some();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut use_panel, "Custom Panel Surface").changed() {
+                            self.prefs.custom_panel = if use_panel {
+                                Some(preset.default_panel())
+                            } else {
+                                None
+                            };
+                            changed = true;
+                        }
+                        let mut rgb = self.prefs.custom_panel.unwrap_or_else(|| preset.default_panel());
+                        ui.add_enabled_ui(use_panel, |ui| {
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                self.prefs.custom_panel = Some(rgb);
+                                changed = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal().dim),
+                            );
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(pal().panel2)
+                        .stroke(Stroke::new(1.0, pal().amber_row_border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Live Preview Card")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(pal().text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let _ = ui.add(
+                                        Button::new(
+                                            RichText::new("Playing")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(pal().amber_dark),
+                                        )
+                                        .fill(pal().amber),
+                                    );
+                                    let _ = ui.add(small_button("Standby"));
+                                });
+                            });
+                            ui.label(
+                                RichText::new(if pal().is_light {
+                                    "Light / Daylight readability mode active"
+                                } else {
+                                    "Dark stage mode active"
+                                })
+                                .size(10.5)
+                                .color(pal().dim),
+                            );
+                        });
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(small_button("Reset Custom Colors")).clicked() {
+                    self.prefs.custom_accent = None;
+                    self.prefs.custom_bg = None;
+                    self.prefs.custom_panel = None;
+                    changed = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Done")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if changed {
+            self.applied_theme = None;
+            if self.persist_prefs {
+                self.prefs.save();
+            }
+            self.request_state();
+        }
+        if close || modal.should_close() {
+            self.themes_open = false;
+        }
+    }
+
     fn restore_session_modal(&mut self, ctx: &egui::Context) {
         let Some(snap) = self.restore_session.clone() else {
             return;
@@ -7753,7 +8071,7 @@ impl SoundyApp {
                 RichText::new("Restore Previous Live Session?")
                     .size(15.5)
                     .strong()
-                    .color(AMBER),
+                    .color(pal().amber),
             );
             ui.add_space(6.0);
             ui.add(
@@ -7764,7 +8082,7 @@ impl SoundyApp {
                         (snap.master * 100.0).round() as i32
                     ))
                     .size(11.5)
-                    .color(TEXT),
+                    .color(pal().text),
                 )
                 .wrap(),
             );
@@ -7819,7 +8137,7 @@ impl SoundyApp {
             self.toast = None;
             return;
         }
-        let color = if toast.error { RED_SOFT } else { TEXT };
+        let color = if toast.error { RED_SOFT } else { pal().text };
         let max_w = (ctx.content_rect().width() - 48.0).clamp(180.0, 480.0);
         egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Foreground)
@@ -7828,7 +8146,7 @@ impl SoundyApp {
                 ui.set_max_width(max_w);
                 Frame::new()
                     .fill(Color32::from_rgb(0x1e, 0x24, 0x2c))
-                    .stroke(Stroke::new(1.0, LINE2))
+                    .stroke(Stroke::new(1.0, pal().line2))
                     .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
@@ -7854,11 +8172,11 @@ impl SoundyApp {
         );
         let card_w = (full.width() - 40.0).clamp(240.0, 430.0);
         let card = egui::Rect::from_center_size(full.center(), Vec2::new(card_w, 86.0));
-        painter.rect_filled(card, CornerRadius::same(theme::RADIUS_PANEL), PANEL2);
+        painter.rect_filled(card, CornerRadius::same(theme::RADIUS_PANEL), pal().panel2);
         painter.rect_stroke(
             card,
             CornerRadius::same(theme::RADIUS_PANEL),
-            Stroke::new(1.0, LINE2),
+            Stroke::new(1.0, pal().line2),
             StrokeKind::Inside,
         );
         painter
@@ -7868,7 +8186,7 @@ impl SoundyApp {
                 Align2::CENTER_CENTER,
                 "Drop a .zip to import - each subfolder becomes a scene",
                 FontId::proportional(13.5),
-                TEXT,
+                pal().text,
             );
     }
 }
@@ -7923,9 +8241,10 @@ impl eframe::App for SoundyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        if self.applied_theme != Some(self.prefs.theme_preset) {
-            self.applied_theme = Some(self.prefs.theme_preset);
-            apply_theme_preset(&ctx, self.prefs.theme_preset);
+        let desired_theme = self.prefs.theme_config();
+        if self.applied_theme.as_ref() != Some(&desired_theme) {
+            self.applied_theme = Some(desired_theme.clone());
+            apply_theme_config(&ctx, &desired_theme);
         }
         if self.persist_prefs && !self.pdf_restored {
             self.pdf_restored = true;
@@ -7951,8 +8270,8 @@ impl eframe::App for SoundyApp {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(BG)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(pal().bg)
+                    .stroke(Stroke::new(1.0, pal().line))
                     .inner_margin(Margin::symmetric(10, 3)),
             )
             .show(ui, |ui| self.menu_bar(ui, &ctx));
@@ -7961,8 +8280,8 @@ impl eframe::App for SoundyApp {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(BG)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(pal().bg)
+                    .stroke(Stroke::new(1.0, pal().line))
                     .inner_margin(Margin::symmetric(12, 5)),
             )
             .show(ui, |ui| self.action_toolbar(ui));
@@ -7971,8 +8290,8 @@ impl eframe::App for SoundyApp {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(TOPBAR)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(pal().topbar)
+                    .stroke(Stroke::new(1.0, pal().line))
                     .inner_margin(Margin::symmetric(14, 8)),
             )
             .show(ui, |ui| self.top_bar(ui));
@@ -7981,14 +8300,14 @@ impl eframe::App for SoundyApp {
             .resizable(false)
             .exact_size(304.0)
             .show_separator_line(false)
-            .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+            .frame(Frame::new().fill(pal().bg).inner_margin(Margin::same(10)))
             .show(ui, |ui| self.scenes_panel(ui));
 
         egui::Panel::right("playing_panel")
             .resizable(false)
             .exact_size(304.0)
             .show_separator_line(false)
-            .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+            .frame(Frame::new().fill(pal().bg).inner_margin(Margin::same(10)))
             .show(ui, |ui| self.playing_panel(ui));
 
         if self.script_open {
@@ -7997,12 +8316,12 @@ impl eframe::App for SoundyApp {
                 .default_size(430.0)
                 .min_size(300.0)
                 .show_separator_line(false)
-                .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+                .frame(Frame::new().fill(pal().bg).inner_margin(Margin::same(10)))
                 .show(ui, |ui| self.script_pdf_panel(ui, &ctx));
         }
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+            .frame(Frame::new().fill(pal().bg).inner_margin(Margin::same(10)))
             .show(ui, |ui| {
                 if self.detached_pads_open {
                     ui.vertical_centered(|ui| {
@@ -8010,7 +8329,7 @@ impl eframe::App for SoundyApp {
                         ui.label(
                             RichText::new("Pads & Sound Grid is open in detached 2nd window.")
                                 .size(13.0)
-                                .color(DIM),
+                                .color(pal().dim),
                         );
                         ui.add_space(10.0);
                         if ui.add(primary_button("Dock Pads Back Here")).clicked() {
@@ -8027,7 +8346,7 @@ impl eframe::App for SoundyApp {
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("soundy_detached_pads"),
                 egui::ViewportBuilder::default()
-                    .with_title("Soundy — Detached Pads Grid")
+                    .with_title("Soundy â€” Detached Pads Grid")
                     .with_inner_size([680.0, 560.0])
                     .with_min_inner_size([360.0, 320.0]),
                 |ui, _class| {
@@ -8035,7 +8354,7 @@ impl eframe::App for SoundyApp {
                         keep_open = false;
                     }
                     egui::CentralPanel::default()
-                        .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+                        .frame(Frame::new().fill(pal().bg).inner_margin(Margin::same(10)))
                         .show(ui, |ui| self.pads_panel(ui));
                 },
             );
@@ -8078,6 +8397,7 @@ impl eframe::App for SoundyApp {
         self.bt_modal(&ctx);
         self.update_modal(&ctx);
         self.diagnostics_modal(&ctx);
+        self.themes_modal(&ctx);
         self.cue_editor_modal(&ctx);
         self.shortcuts_modal(&ctx);
         self.midi_learn_modal(&ctx);
@@ -8164,8 +8484,8 @@ fn scene_row(
     let mut action = None;
     let mut reordered_to = None;
     let mut actions_min_x: Option<f32> = None;
-    let fill = if active { AMBER_ROW_BG } else { PANEL2 };
-    let stroke_color = if active { AMBER_ROW_BORDER } else { LINE };
+    let fill = if active { pal().amber_row_bg } else { pal().panel2 };
+    let stroke_color = if active { pal().amber_row_border } else { pal().line };
     let row = Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke_color))
@@ -8176,12 +8496,12 @@ fn scene_row(
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((first, last)) = actions {
-                        let del_r = mini_action_button(ui, "x", if active { RED } else { DIM2 })
+                        let del_r = mini_action_button(ui, "x", if active { RED } else { pal().dim2 })
                             .on_hover_text("Delete scene");
                         if del_r.clicked() {
                             action = Some(RowActionKind::Delete);
                         }
-                        let edit_r = mini_action_button(ui, "E", DIM).on_hover_text("Edit scene");
+                        let edit_r = mini_action_button(ui, "E", pal().dim).on_hover_text("Edit scene");
                         if edit_r.clicked() {
                             action = Some(RowActionKind::Edit);
                         }
@@ -8190,8 +8510,8 @@ fn scene_row(
                                 !last,
                                 Button::new(RichText::new("v").size(10.0))
                                     .min_size(Vec2::new(20.0, 20.0))
-                                    .fill(BTN_BG)
-                                    .stroke(Stroke::new(1.0, LINE)),
+                                    .fill(pal().btn_bg)
+                                    .stroke(Stroke::new(1.0, pal().line)),
                             )
                             .on_hover_text("Move scene down");
                         if down_r.clicked() {
@@ -8202,8 +8522,8 @@ fn scene_row(
                                 !first,
                                 Button::new(RichText::new("^").size(10.0))
                                     .min_size(Vec2::new(20.0, 20.0))
-                                    .fill(BTN_BG)
-                                    .stroke(Stroke::new(1.0, LINE)),
+                                    .fill(pal().btn_bg)
+                                    .stroke(Stroke::new(1.0, pal().line)),
                             )
                             .on_hover_text("Move scene up");
                         if up_r.clicked() {
@@ -8218,13 +8538,13 @@ fn scene_row(
                                 RichText::new(number)
                                     .size(9.0)
                                     .strong()
-                                    .color(if active { AMBER } else { DIM2 }),
+                                    .color(if active { pal().amber } else { pal().dim2 }),
                             ),
                         );
                         ui.vertical(|ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new(name).size(12.5).strong().color(TEXT),
+                                    RichText::new(name).size(12.5).strong().color(pal().text),
                                 )
                                 .truncate(),
                             );
@@ -8232,7 +8552,7 @@ fn scene_row(
                                 Label::new(
                                     RichText::new(sub)
                                         .size(9.5)
-                                        .color(if playing { GREEN } else { DIM2 }),
+                                        .color(if playing { GREEN } else { pal().dim2 }),
                                 )
                                 .truncate(),
                             );
@@ -8263,7 +8583,7 @@ fn scene_row(
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(theme::RADIUS_ROW),
-                Stroke::new(2.0, AMBER),
+                Stroke::new(2.0, pal().amber),
                 StrokeKind::Inside,
             );
         }
@@ -8277,7 +8597,7 @@ fn scene_row(
         ui.painter().rect_stroke(
             click_rect,
             CornerRadius::same(theme::RADIUS_ROW),
-            Stroke::new(1.0, LINE2),
+            Stroke::new(1.0, pal().line2),
             StrokeKind::Inside,
         );
     }
@@ -8315,29 +8635,29 @@ fn pad_cell(
     let pressed = response.is_pointer_button_down_on();
     let fill = if pad.playing {
         if pressed {
-            AMBER_PLAYING_PRESS
+            pal().amber_playing_press
         } else {
-            AMBER_PLAYING_BG
+            pal().amber_playing_bg
         }
     } else if hovered {
         Color32::from_rgb(0x1e, 0x23, 0x2b)
     } else {
-        PANEL2
+        pal().panel2
     };
     let border = if dnd_hover {
-        AMBER
+        pal().amber
     } else if pad.armed_stop {
         RED
     } else if pad.playing {
-        AMBER
+        pal().amber
     } else if let Some([r, g, b]) = pad.defaults.color {
         Color32::from_rgb(r, g, b)
     } else if matches!(pad.status, PadStatus::Error) {
         RED_BORDER
     } else if hovered {
-        LINE2
+        pal().line2
     } else {
-        LINE
+        pal().line
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), fill);
@@ -8355,8 +8675,8 @@ fn pad_cell(
     let hk_text = pad.defaults.hotkey.as_deref();
     let name_right_reserve = if hk_text.is_some() { 54.0 } else { 10.0 };
     let name_color = match pad.status {
-        PadStatus::Error => DIM2,
-        _ => TEXT,
+        PadStatus::Error => pal().dim2,
+        _ => pal().text,
     };
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -8384,7 +8704,7 @@ fn pad_cell(
                 pad.track.folder.as_str()
             })
             .size(9.5)
-            .color(DIM2),
+            .color(pal().dim2),
         )
         .truncate(),
     );
@@ -8398,7 +8718,7 @@ fn pad_cell(
             Align2::RIGHT_TOP,
             format!("[{hk}]"),
             FontId::proportional(9.5),
-            AMBER,
+            pal().amber,
         );
     }
 
@@ -8426,9 +8746,9 @@ fn pad_cell(
                 if !cat_tag.is_empty() {
                     label.push_str(&format!("  [{cat_tag}]"));
                 }
-                (label, DIM)
+                (label, pal().dim)
             }
-            PadStatus::Loading => ("loading".to_string(), DIM2),
+            PadStatus::Loading => ("loading".to_string(), pal().dim2),
             PadStatus::Error => ("error".to_string(), Color32::from_rgb(0xff, 0x8a, 0x96)),
         }
     };
@@ -8444,11 +8764,11 @@ fn pad_cell(
         foot_color,
     );
     let dot_color = if pad.playing {
-        AMBER
+        pal().amber
     } else {
         match pad.status {
             PadStatus::Ready => GREEN,
-            PadStatus::Loading => DIM2,
+            PadStatus::Loading => pal().dim2,
             PadStatus::Error => RED,
         }
     };
@@ -8571,14 +8891,14 @@ fn hotkey_picker_row(
         }
     }
     ui.horizontal_wrapped(|ui| {
-        ui.add(Label::new(RichText::new(label).size(11.0).color(DIM)));
+        ui.add(Label::new(RichText::new(label).size(11.0).color(pal().dim)));
         let badge = if hotkey.trim().is_empty() {
             "None".to_string()
         } else {
             format!("[{}]", hotkey.trim())
         };
         ui.add(Label::new(
-            RichText::new(badge).size(11.5).strong().color(AMBER),
+            RichText::new(badge).size(11.5).strong().color(pal().amber),
         ));
         let bind_label = if *listening {
             "Press key... (Esc)"
@@ -8613,7 +8933,7 @@ fn vu_meter_bar(ui: &mut Ui, width: f32, height: f32, peak: f32, clipping: bool)
     let w = width.max(24.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(2), INPUT_BG);
+    painter.rect_filled(rect, CornerRadius::same(2), pal().input_bg);
     let norm = (peak / 1.1).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(2.0);
@@ -8621,7 +8941,7 @@ fn vu_meter_bar(ui: &mut Ui, width: f32, height: f32, peak: f32, clipping: bool)
         let col = if clipping || peak >= 0.96 {
             RED
         } else if peak >= 0.72 {
-            AMBER
+            pal().amber
         } else {
             GREEN
         };
@@ -8665,11 +8985,11 @@ fn studio_fader(
     let track_rect = egui::Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
     let painter = ui.painter().with_clip_rect(rect);
 
-    painter.rect_filled(track_rect, CornerRadius::same(5), INPUT_BG);
+    painter.rect_filled(track_rect, CornerRadius::same(5), pal().input_bg);
     painter.rect_stroke(
         track_rect,
         CornerRadius::same(5),
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, pal().line),
         StrokeKind::Inside,
     );
 
@@ -8681,7 +9001,7 @@ fn studio_fader(
                 egui::pos2(ux, track_rect.top() + 2.0),
                 egui::pos2(ux, track_rect.bottom() - 2.0),
             ],
-            Stroke::new(1.5, LINE2),
+            Stroke::new(1.5, pal().line2),
         );
     }
 
@@ -8702,12 +9022,12 @@ fn studio_fader(
     painter.rect_filled(
         thumb_rect,
         CornerRadius::same(5),
-        if active { BTN_HOVER } else { BTN_ACTIVE },
+        if active { pal().btn_hover } else { pal().btn_active },
     );
     painter.rect_stroke(
         thumb_rect,
         CornerRadius::same(5),
-        Stroke::new(if active { 1.4 } else { 1.0 }, if response.dragged() { AMBER } else { LINE_HOVER }),
+        Stroke::new(if active { 1.4 } else { 1.0 }, if response.dragged() { pal().amber } else { pal().line_hover }),
         StrokeKind::Inside,
     );
     response
@@ -8715,30 +9035,30 @@ fn studio_fader(
 
 fn secondary_button(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add(
-        Button::new(RichText::new(text).size(11.5).color(TEXT))
-            .fill(BTN_BG)
-            .stroke(Stroke::new(1.0, LINE2))
+        Button::new(RichText::new(text).size(11.5).color(pal().text))
+            .fill(pal().btn_bg)
+            .stroke(Stroke::new(1.0, pal().line2))
             .min_size(Vec2::new(0.0, 36.0)),
     )
 }
 
 fn small_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).size(11.0).color(TEXT))
-        .fill(BTN_BG)
-        .stroke(Stroke::new(1.0, LINE2))
+    Button::new(RichText::new(text.to_string()).size(11.0).color(pal().text))
+        .fill(pal().btn_bg)
+        .stroke(Stroke::new(1.0, pal().line2))
         .min_size(Vec2::new(0.0, 26.0))
 }
 
 fn small_primary_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).size(11.0).strong().color(AMBER_DARK))
-        .fill(AMBER)
+    Button::new(RichText::new(text.to_string()).size(11.0).strong().color(pal().amber_dark))
+        .fill(pal().amber)
         .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, 26.0))
 }
 
 fn primary_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).size(12.0).strong().color(AMBER_DARK))
-        .fill(AMBER)
+    Button::new(RichText::new(text.to_string()).size(12.0).strong().color(pal().amber_dark))
+        .fill(pal().amber)
         .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, 32.0))
 }
@@ -8747,30 +9067,30 @@ fn mini_action_button(ui: &mut Ui, text: &str, color: Color32) -> egui::Response
     ui.add(
         Button::new(RichText::new(text).size(10.0).color(color))
             .min_size(Vec2::new(20.0, 20.0))
-            .fill(BTN_BG)
-            .stroke(Stroke::new(1.0, LINE)),
+            .fill(pal().btn_bg)
+            .stroke(Stroke::new(1.0, pal().line)),
     )
 }
 
 fn status_chip(ui: &mut Ui, dot_color: Color32, text: &str) {
     Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(pal().panel)
+        .stroke(Stroke::new(1.0, pal().line))
         .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
         .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
-                ui.add(Label::new(RichText::new(text).size(10.5).color(DIM)));
+                ui.add(Label::new(RichText::new(text).size(10.5).color(pal().dim)));
             });
         });
 }
 
 fn status_chip_with_color(ui: &mut Ui, color: Color32, text: &str) {
     Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(pal().panel)
+        .stroke(Stroke::new(1.0, pal().line))
         .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
         .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
@@ -8781,13 +9101,13 @@ fn status_chip_with_color(ui: &mut Ui, color: Color32, text: &str) {
 fn amber_chip(ui: &mut Ui, text: &str) {
     let max_w = ui.available_width().max(24.0);
     Frame::new()
-        .fill(AMBER_CHIP_BG)
-        .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+        .fill(pal().amber_chip_bg)
+        .stroke(Stroke::new(1.0, pal().amber_chip_border))
         .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_max_width((max_w - 18.0).max(20.0));
-            ui.add(Label::new(RichText::new(text).size(10.0).color(AMBER)).truncate());
+            ui.add(Label::new(RichText::new(text).size(10.0).color(pal().amber)).truncate());
         });
 }
 
@@ -8795,11 +9115,11 @@ fn centered_message(ui: &mut Ui, title: &str, body: &str) {
     ui.add_space(28.0);
     ui.vertical_centered(|ui| {
         ui.add(Label::new(
-            RichText::new(title).strong().size(15.0).color(TEXT),
+            RichText::new(title).strong().size(15.0).color(pal().text),
         ));
         ui.add_space(4.0);
         ui.add(
-            Label::new(RichText::new(body).size(12.0).color(DIM)).wrap(),
+            Label::new(RichText::new(body).size(12.0).color(pal().dim)).wrap(),
         );
     });
 }
@@ -8807,13 +9127,13 @@ fn centered_message(ui: &mut Ui, title: &str, body: &str) {
 fn brand_logo(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), AMBER);
+    painter.rect_filled(rect, CornerRadius::same(8), pal().amber);
     let bars = [(7.0, 10.0, 3.0, 8.0), (12.5, 6.0, 3.0, 16.0), (18.0, 12.0, 3.0, 6.0)];
     for (x, y, w, h) in bars {
         painter.rect_filled(
             egui::Rect::from_min_size(rect.min + Vec2::new(x, y), Vec2::new(w, h)),
             CornerRadius::same(1),
-            AMBER_DARK,
+            pal().amber_dark,
         );
     }
 }
@@ -8846,74 +9166,69 @@ fn draw_qr(ui: &mut Ui, data: &str, size: f32) {
     }
 }
 
-fn apply_theme_preset(ctx: &egui::Context, preset: ThemePreset) {
-    let [r, g, b] = preset.accent();
-    let accent = Color32::from_rgb(r, g, b);
-    ctx.all_styles_mut(|style| {
-        let v = &mut style.visuals;
-        if preset == ThemePreset::HighContrastStage {
-            v.panel_fill = Color32::from_rgb(0x05, 0x05, 0x07);
-            v.window_fill = Color32::from_rgb(0x0b, 0x0c, 0x10);
-            v.extreme_bg_color = Color32::BLACK;
-            v.widgets.inactive.bg_stroke = Stroke::new(1.5, accent);
-        } else {
-            v.panel_fill = BG;
-            v.window_fill = PANEL;
-            v.extreme_bg_color = INPUT_BG;
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE2);
-        }
-        v.hyperlink_color = accent;
-        v.selection.stroke = Stroke::new(1.0, accent);
-    });
-}
-
-fn configure_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.window_stroke = Stroke::new(1.0, LINE2);
+fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
+    let resolved = cfg.resolve();
+    set_ui_palette(&resolved);
+    let p = pal();
+    let radius = CornerRadius::same(8);
+    let mut visuals = if p.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.panel;
+    visuals.window_stroke = Stroke::new(1.0, p.line2);
     visuals.window_corner_radius = CornerRadius::same(14);
     visuals.menu_corner_radius = CornerRadius::same(8);
-    visuals.extreme_bg_color = INPUT_BG;
-    visuals.faint_bg_color = PANEL2;
+    visuals.extreme_bg_color = p.input_bg;
+    visuals.faint_bg_color = p.panel2;
     visuals.error_fg_color = RED;
-    visuals.warn_fg_color = AMBER;
-    visuals.hyperlink_color = AMBER;
-    visuals.selection.bg_fill = Color32::from_rgb(0x5a, 0x3f, 0x1c);
-    visuals.selection.stroke = Stroke::new(1.0, AMBER);
+    visuals.warn_fg_color = p.amber;
+    visuals.hyperlink_color = p.amber;
+    visuals.selection.bg_fill = p.accent_selection;
+    visuals.selection.stroke = Stroke::new(1.0, p.amber);
 
-    let radius = CornerRadius::same(8);
-    visuals.widgets.noninteractive.bg_fill = PANEL;
-    visuals.widgets.noninteractive.weak_bg_fill = PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.noninteractive.bg_fill = p.panel;
+    visuals.widgets.noninteractive.weak_bg_fill = p.panel;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = BTN_BG;
-    visuals.widgets.inactive.weak_bg_fill = BTN_BG;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE2);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    let inactive_stroke = if cfg.preset == ThemePreset::HighContrastStage && cfg.custom_panel.is_none() {
+        Stroke::new(1.5, p.amber)
+    } else {
+        Stroke::new(1.0, p.line2)
+    };
+    visuals.widgets.inactive.bg_fill = p.btn_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.btn_bg;
+    visuals.widgets.inactive.bg_stroke = inactive_stroke;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.inactive.corner_radius = radius;
 
-    visuals.widgets.hovered.bg_fill = BTN_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = BTN_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x46, 0x52, 0x62));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.bg_fill = p.btn_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.btn_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.line_hover);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.hovered.corner_radius = radius;
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x2a, 0x31, 0x3d);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2a, 0x31, 0x3d);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, AMBER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.active.bg_fill = p.btn_active;
+    visuals.widgets.active.weak_bg_fill = p.btn_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.amber);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.active.corner_radius = radius;
 
-    visuals.widgets.open.bg_fill = BTN_HOVER;
-    visuals.widgets.open.weak_bg_fill = BTN_HOVER;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, LINE2);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.open.bg_fill = p.btn_hover;
+    visuals.widgets.open.weak_bg_fill = p.btn_hover;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.line2);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.open.corner_radius = radius;
 
     ctx.set_visuals(visuals);
+}
+
+fn configure_style(ctx: &egui::Context) {
+    apply_theme_config(ctx, &ThemeConfig::default());
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 5.0);

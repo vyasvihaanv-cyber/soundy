@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use soundy_core::MixerPermission;
+use soundy_core::{MixerPermission, ThemeConfig, ThemePreset};
 
 const ALL_SOUNDS: &str = "__all__";
 
@@ -87,36 +87,6 @@ pub struct MidiBinding {
     pub source_kind: MidiSourceKind,
     pub code: u8,
     pub target: MidiTarget,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ThemePreset {
-    #[default]
-    AmberStage,
-    CyanStudio,
-    EmeraldCue,
-    HighContrastStage,
-}
-
-impl ThemePreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemePreset::AmberStage => "Amber Stage (Classic)",
-            ThemePreset::CyanStudio => "Cyan Studio",
-            ThemePreset::EmeraldCue => "Emerald Cue",
-            ThemePreset::HighContrastStage => "High-Contrast Stage",
-        }
-    }
-
-    pub fn accent(self) -> [u8; 3] {
-        match self {
-            ThemePreset::AmberStage => soundy_core::theme::AMBER,
-            ThemePreset::CyanStudio => [0x38, 0xbd, 0xf8],
-            ThemePreset::EmeraldCue => [0x34, 0xd3, 0x99],
-            ThemePreset::HighContrastStage => [0xff, 0xd6, 0x0a],
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -218,6 +188,12 @@ pub struct Prefs {
     #[serde(default)]
     pub theme_preset: ThemePreset,
     #[serde(default)]
+    pub custom_accent: Option<[u8; 3]>,
+    #[serde(default)]
+    pub custom_bg: Option<[u8; 3]>,
+    #[serde(default)]
+    pub custom_panel: Option<[u8; 3]>,
+    #[serde(default)]
     pub shows: Vec<ShowProfile>,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
@@ -243,6 +219,9 @@ impl Default for Prefs {
             shortcuts: ShortcutMap::default(),
             midi_bindings: Vec::new(),
             theme_preset: ThemePreset::AmberStage,
+            custom_accent: None,
+            custom_bg: None,
+            custom_panel: None,
             shows: Vec::new(),
             minimize_to_tray: true,
             pairing_pin: String::new(),
@@ -304,6 +283,15 @@ impl Prefs {
             Some(id) => id.to_string(),
             None => ALL_SOUNDS.to_string(),
         });
+    }
+
+    pub fn theme_config(&self) -> ThemeConfig {
+        ThemeConfig {
+            preset: self.theme_preset,
+            custom_accent: self.custom_accent,
+            custom_bg: self.custom_bg,
+            custom_panel: self.custom_panel,
+        }
     }
 
     pub fn register_show(&mut self, name: impl Into<String>, path: impl Into<String>) {

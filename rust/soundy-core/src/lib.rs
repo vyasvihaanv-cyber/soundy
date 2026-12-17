@@ -31,7 +31,7 @@ pub use import::{
 pub use library::{scan_library, Library};
 pub use protocol::*;
 pub use scenes::{clean_name, clean_tracks, valid_track_id, ImportedScene, SceneStore};
-pub use theme::format_time_secs;
+pub use theme::{format_time_secs, ThemeConfig, ThemePalette, ThemePreset};
 pub use track::{is_audio_path, natural_cmp, track_id};
 pub use track_config::{
     build_target_rel, clean_hotkey, DuckRole, PadCategory, TrackConfig, TrackConfigStore,
