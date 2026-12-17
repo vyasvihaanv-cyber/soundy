@@ -258,6 +258,7 @@ pub struct SoundEngine {
 }
 
 impl SoundEngine {
+    #[allow(dead_code)]
     pub fn new(master: f32) -> Self {
         Self::with_devices(master, None, None)
     }
@@ -351,6 +352,7 @@ impl SoundEngine {
         )
     }
 
+    #[allow(dead_code)]
     pub fn play_with(
         &mut self,
         decoded: &Decoded,

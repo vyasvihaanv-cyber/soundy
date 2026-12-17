@@ -511,7 +511,7 @@ fn discover_once(timeout: Duration) -> Option<String> {
                     }
                 }
                 let oct = v4.ip.octets();
-                if soundy_core::classify_interface_kind(&iface.name, oct) == "usb_tether" {
+                if soundy_core::classify_interface_kind(&iface.name) == "usb_tether" {
                     let gw = Ipv4Addr::new(oct[0], oct[1], oct[2], 1);
                     if !peer_candidates.contains(&gw) {
                         peer_candidates.push(gw);

@@ -91,7 +91,6 @@ mod winmm {
     use super::*;
     use std::ffi::c_void;
     use std::pin::Pin;
-    use std::ptr::null_mut;
 
     const MMSYSERR_NOERROR: u32 = 0;
     const CALLBACK_FUNCTION: u32 = 0x0003_0000;
@@ -339,7 +338,7 @@ mod winmm {
             let sz = std::mem::size_of::<MidiHdr>() as u32;
             unsafe {
                 let _ = midiInUnprepareHeader(self.handle, hdr_ptr, sz);
-                self.hdrs[idx] = std::mem::zeroed();
+                *self.hdrs[idx] = std::mem::zeroed();
                 self.hdrs[idx].lp_data = self.bufs[idx].as_mut_ptr();
                 self.hdrs[idx].dw_buffer_length = SYSEX_BUF_LEN as u32;
                 self.hdrs[idx].dw_user = idx;
@@ -432,7 +431,7 @@ mod winmm {
         let mut latest_info: Option<InfoResponse> = None;
         let mut ping_seq = 1u32;
 
-        let mut emit_summary = |ins: &[(usize, String)],
+        let emit_summary = |ins: &[(usize, String)],
                                 outs: &[(usize, String)],
                                 active: Option<&str>,
                                 rx_c: u64,
