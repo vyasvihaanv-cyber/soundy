@@ -9,6 +9,7 @@ mod app;
 mod audio;
 mod midi;
 mod net;
+mod pdf_view;
 mod prefs;
 mod tray;
 mod usb;

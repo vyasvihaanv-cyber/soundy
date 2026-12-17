@@ -442,6 +442,7 @@ pub fn import_zip_and_scan(
 pub struct ShowPackMetadata {
     pub scenes_json: Option<String>,
     pub tracks_json: Option<String>,
+    pub cues_json: Option<String>,
 }
 
 /// Reads `.soundy/scenes.json` and `.soundy/tracks.json` from a zip if present.
@@ -470,9 +471,18 @@ pub fn read_show_pack_metadata(upload_path: &Path) -> Option<ShowPackMetadata> {
                     meta.tracks_json = Some(text);
                 }
             }
+        } else if normalized.eq_ignore_ascii_case(".soundy/cues.json")
+            || normalized.to_ascii_lowercase().ends_with("/.soundy/cues.json")
+        {
+            if entry.size() <= 4 * 1024 * 1024 {
+                let mut text = String::new();
+                if io::Read::read_to_string(&mut entry, &mut text).is_ok() {
+                    meta.cues_json = Some(text);
+                }
+            }
         }
     }
-    if meta.scenes_json.is_some() || meta.tracks_json.is_some() {
+    if meta.scenes_json.is_some() || meta.tracks_json.is_some() || meta.cues_json.is_some() {
         Some(meta)
     } else {
         None
@@ -507,7 +517,7 @@ pub fn export_show_pack_bytes(library_dir: &Path) -> Result<(Vec<u8>, usize)> {
         }
 
         let soundy_dir = library_dir.join(".soundy");
-        for name in ["scenes.json", "tracks.json"] {
+        for name in ["scenes.json", "tracks.json", "cues.json"] {
             let path = soundy_dir.join(name);
             if path.is_file() {
                 if let Ok(bytes) = fs::read(&path) {
@@ -763,7 +773,12 @@ mod tests {
         .unwrap();
         fs::write(
             lib.join(".soundy/tracks.json"),
-            r#"{"version":1,"order":[],"settings":{}}"#,
+            r#"{"version":1,"order":[],"settings":{"x":{"gain":0.9,"fadeIn":1.5,"category":"music","color":[48,140,210]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            lib.join(".soundy/cues.json"),
+            r#"[{"id":"q1","cueNumber":"Q1","title":"Curtain","note":"","crossfade":true,"pdfPage":2}]"#,
         )
         .unwrap();
 
@@ -773,7 +788,8 @@ mod tests {
         fs::write(&export_zip, &bytes).unwrap();
         let meta = read_show_pack_metadata(&export_zip).unwrap();
         assert!(meta.scenes_json.unwrap().contains("\"hotkey\":\"1\""));
-        assert!(meta.tracks_json.is_some());
+        assert!(meta.tracks_json.unwrap().contains("\"category\":\"music\""));
+        assert!(meta.cues_json.unwrap().contains("\"cueNumber\":\"Q1\""));
         let _ = fs::remove_dir_all(&base);
     }
 }

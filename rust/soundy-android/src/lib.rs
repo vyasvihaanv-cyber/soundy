@@ -6,6 +6,7 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 mod app;
+mod device;
 mod midi;
 mod net;
 mod updater;

@@ -17,14 +17,19 @@ use qrcode::{Color as QrColor, QrCode};
 use soundy_core::midi_proto::{MidiPacket, MidiStatusSummary};
 use soundy_core::{
     clean_hotkey, clean_name, natural_cmp, now_ms, random_hex, theme, AddressInfo, DesktopState,
-    DuckRole, InfoResponse, MixerCommand, MixerPermission, NextSceneState, PairingResponse, Scene,
-    SceneState, Track, TrackConfig, TrackDefaults, TrackEditRequest, TrackState, UpdateCheck,
+    DuckRole, InfoResponse, MixerCommand, MixerPermission, NextSceneState, PadCategory,
+    PairingResponse, Scene, SceneState, ScriptCue, Track, TrackConfig, TrackDefaults,
+    TrackEditRequest, TrackState, UpdateCheck,
 };
 
 use crate::audio::{list_output_devices, Decoded, PlayOptions, SoundEngine};
 use crate::midi::{MidiEvent, MidiHandle};
 use crate::net::{spawn_net, ImportSource, NetConfig, NetEvent, NetHandle};
-use crate::prefs::Prefs;
+use crate::pdf_view::PdfViewerState;
+use crate::prefs::{
+    MidiBinding, MidiSourceKind, MidiTarget, Prefs, SavedVoice, SessionSnapshot, ShortcutMap,
+    ShowProfile, ThemePreset,
+};
 use crate::tray::{TrayCommand, TrayHandle};
 use crate::usb::UsbSnapshot;
 
@@ -115,6 +120,8 @@ struct EditSoundModal {
     duck_depth: f32,
     hotkey: String,
     listening_hotkey: bool,
+    category: PadCategory,
+    color: Option<[u8; 3]>,
     scenes_checked: HashSet<String>,
     focus: bool,
 }
@@ -139,6 +146,15 @@ struct AudioSettingsModal {
     cue_device: Option<String>,
     stop_all_fade: f32,
     panic_fade: f32,
+    crossfade_secs: f32,
+}
+
+#[derive(Clone, Debug)]
+struct IntegrityIssue {
+    severity: &'static str,
+    title: String,
+    detail: String,
+    fix_clean_scene_refs: bool,
 }
 
 enum PadStatus {
@@ -151,8 +167,29 @@ struct PadView {
     track: Track,
     status: PadStatus,
     playing: bool,
+    armed_stop: bool,
     duration: f32,
     defaults: TrackDefaults,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptPaneMode {
+    Split,
+    CuesOnly,
+    PdfOnly,
+}
+
+struct CueEditorModal {
+    edit_index: Option<usize>,
+    id: String,
+    cue_number: String,
+    title: String,
+    note: String,
+    scene_id: Option<String>,
+    track_id: Option<String>,
+    crossfade: bool,
+    pdf_page_str: String,
+    focus: bool,
 }
 
 struct LiveRow {
@@ -167,6 +204,7 @@ struct LiveRow {
     pos: f32,
     peak: f32,
     pending_delay: f32,
+    peaks: Option<Arc<[f32]>>,
 }
 
 enum LiveAction {
@@ -223,6 +261,10 @@ pub struct SoundyApp {
     midi: Option<MidiHandle>,
     midi_rx: Option<Receiver<MidiEvent>>,
     midi_summary: MidiStatusSummary,
+    midi_modal_open: bool,
+    midi_learn_target: Option<MidiTarget>,
+    midi_guide_open: bool,
+    last_midi_seen: Option<String>,
     tray: Option<TrayHandle>,
     quitting_from_tray: bool,
     update_open: bool,
@@ -233,6 +275,24 @@ pub struct SoundyApp {
     update_info: Option<UpdateCheck>,
     update_error: Option<String>,
     update_progress: Option<(String, u64, u64)>,
+    diagnostics_open: bool,
+    integrity_issues: Vec<IntegrityIssue>,
+    logs: VecDeque<String>,
+    cues: Vec<ScriptCue>,
+    cue_index: Option<usize>,
+    script_open: bool,
+    script_mode: ScriptPaneMode,
+    cue_editor: Option<CueEditorModal>,
+    shortcuts_open: bool,
+    shortcut_listening: Option<usize>,
+    pdf: PdfViewerState,
+    pdf_restored: bool,
+    pdf_page_input: String,
+    double_tap_armed: HashMap<String, Instant>,
+    detached_pads_open: bool,
+    restore_session: Option<SessionSnapshot>,
+    last_session_snap: Instant,
+    applied_theme: Option<ThemePreset>,
     importing: bool,
     import_queue: VecDeque<(String, ImportSource)>,
     toast: Option<Toast>,
@@ -265,6 +325,11 @@ impl SoundyApp {
             None => (None, false),
         };
         let now = Instant::now();
+        let restore_session = if persist_prefs {
+            SessionSnapshot::load_unclean()
+        } else {
+            None
+        };
         Self {
             net,
             events,
@@ -307,6 +372,10 @@ impl SoundyApp {
             midi: None,
             midi_rx: None,
             midi_summary: MidiStatusSummary::default(),
+            midi_modal_open: false,
+            midi_learn_target: None,
+            midi_guide_open: false,
+            last_midi_seen: None,
             tray: None,
             quitting_from_tray: false,
             update_open: false,
@@ -317,6 +386,24 @@ impl SoundyApp {
             update_info: None,
             update_error: None,
             update_progress: None,
+            diagnostics_open: false,
+            integrity_issues: Vec::new(),
+            logs: VecDeque::with_capacity(200),
+            cues: Vec::new(),
+            cue_index: None,
+            script_open: false,
+            script_mode: ScriptPaneMode::Split,
+            cue_editor: None,
+            shortcuts_open: false,
+            shortcut_listening: None,
+            pdf: PdfViewerState::default(),
+            pdf_restored: false,
+            pdf_page_input: "1".to_string(),
+            double_tap_armed: HashMap::new(),
+            detached_pads_open: false,
+            restore_session,
+            last_session_snap: now,
+            applied_theme: None,
             importing: false,
             import_queue: VecDeque::new(),
             toast: None,
@@ -368,6 +455,16 @@ impl SoundyApp {
                 self.net.fetch_track_config();
             }
             NetEvent::Scenes(scenes) => self.set_scenes(scenes),
+            NetEvent::Cues(cues) => {
+                self.cues = cues;
+                if let Some(idx) = self.cue_index {
+                    if self.cues.is_empty() {
+                        self.cue_index = None;
+                    } else if idx >= self.cues.len() {
+                        self.cue_index = Some(self.cues.len() - 1);
+                    }
+                }
+            }
             NetEvent::TrackConfig(cfg) => self.track_config = cfg,
             NetEvent::TrackEdited(result) => match result {
                 Ok(resp) => {
@@ -654,6 +751,14 @@ impl SoundyApp {
                 }
             }
             MixerCommand::SelectScene { scene_id } => self.select_scene(scene_id),
+            MixerCommand::CrossfadeScene { scene_id, duration } => {
+                let fade = duration.unwrap_or(self.prefs.crossfade_secs).clamp(0.1, 10.0);
+                self.crossfade_to_scene(Some(scene_id), fade);
+            }
+            MixerCommand::CrossfadeNext { duration } => {
+                let fade = duration.unwrap_or(self.prefs.crossfade_secs).clamp(0.1, 10.0);
+                self.crossfade_next(Some(fade));
+            }
             MixerCommand::NextScene => self.next_scene(),
             MixerCommand::PrevScene => self.previous_scene(),
             MixerCommand::StopAll => self.stop_all_sounds(),
@@ -821,9 +926,22 @@ impl SoundyApp {
         }
     }
 
+    fn push_log(&mut self, msg: impl Into<String>) {
+        if self.logs.len() >= 200 {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(msg.into());
+    }
+
     fn show_toast(&mut self, message: impl Into<String>, error: bool) {
+        let msg = message.into();
+        if error {
+            self.push_log(format!("[ERR] {msg}"));
+        } else {
+            self.push_log(format!("[INFO] {msg}"));
+        }
         self.toast = Some(Toast {
-            message: message.into(),
+            message: msg,
             error,
             shown_at: Instant::now(),
         });
@@ -954,6 +1072,49 @@ impl SoundyApp {
         self.go_flash = Some(Instant::now());
     }
 
+    fn crossfade_next(&mut self, duration: Option<f32>) {
+        let Some(index) = self.next_scene_target() else {
+            self.show_toast(
+                if self.scenes.is_empty() {
+                    "No scenes yet - create one first"
+                } else {
+                    "End of scenes"
+                },
+                false,
+            );
+            return;
+        };
+        let fade = duration.unwrap_or(self.prefs.crossfade_secs).clamp(0.1, 10.0);
+        let id = self.scenes[index].id.clone();
+        self.crossfade_to_scene(Some(id), fade);
+    }
+
+    fn crossfade_to_scene(&mut self, scene_id: Option<String>, fade: f32) {
+        let fade = fade.clamp(0.1, 10.0);
+        let stopped = self.engine.stop_all(fade);
+        self.select_scene(scene_id.clone());
+        let first_playable = scene_id.as_ref().and_then(|sid| {
+            self.scenes
+                .iter()
+                .find(|s| &s.id == sid)
+                .and_then(|s| s.tracks.iter().find(|tid| self.track_index.contains_key(tid.as_str())).cloned())
+        });
+        if let Some(tid) = first_playable {
+            self.play_track_with_overrides(&tid, None, Some(fade));
+        } else if stopped > 0 {
+            self.request_state();
+        }
+        self.go_flash = Some(Instant::now());
+        self.push_log(format!("Crossfaded scene ({fade:.1}s)"));
+    }
+
+    fn crossfade_to_track(&mut self, track_id: &str, force_loop: Option<bool>, fade: f32) {
+        let fade = fade.clamp(0.1, 10.0);
+        self.engine.stop_all(fade);
+        self.play_track_with_overrides(track_id, force_loop, Some(fade));
+        self.push_log(format!("Crossfaded to track {track_id} ({fade:.1}s)"));
+    }
+
     fn previous_scene(&mut self) {
         let Some(index) = self.previous_scene_target() else {
             self.show_toast(
@@ -1074,6 +1235,9 @@ impl SoundyApp {
     }
 
     fn duplicate_scene(&mut self, scene: &Scene) {
+        if self.deny_if_locked() {
+            return;
+        }
         let base_name = clean_name(&format!("{} copy", scene.name));
         let mut candidate = if base_name.is_empty() {
             "Scene copy".to_string()
@@ -1148,6 +1312,9 @@ impl SoundyApp {
     }
 
     fn open_scene_editor(&mut self, scene: Option<&Scene>) {
+        if self.deny_if_locked() {
+            return;
+        }
         let editor = match scene {
             Some(scene) => SceneEditor {
                 scene_id: Some(scene.id.clone()),
@@ -1434,6 +1601,9 @@ impl SoundyApp {
     }
 
     fn open_rename_scene(&mut self, scene: &Scene) {
+        if self.deny_if_locked() {
+            return;
+        }
         self.rename_scene = Some(RenameSceneModal {
             scene_id: scene.id.clone(),
             name: scene.name.clone(),
@@ -1442,6 +1612,9 @@ impl SoundyApp {
     }
 
     fn open_rename_sound(&mut self, track: &Track) {
+        if self.deny_if_locked() {
+            return;
+        }
         self.rename_sound = Some(RenameSoundModal {
             track_id: track.id.clone(),
             name: track.name.clone(),
@@ -1450,6 +1623,9 @@ impl SoundyApp {
     }
 
     fn open_edit_sound(&mut self, track: &Track) {
+        if self.deny_if_locked() {
+            return;
+        }
         let defaults = self
             .track_config
             .settings
@@ -1475,9 +1651,35 @@ impl SoundyApp {
             duck_depth: defaults.duck_depth,
             hotkey: defaults.hotkey.unwrap_or_default(),
             listening_hotkey: false,
+            category: defaults.category,
+            color: defaults.color,
             scenes_checked,
             focus: true,
         });
+    }
+
+    fn switch_show_profile(&mut self, profile: &ShowProfile) {
+        if self.persist_prefs {
+            let mut changed = false;
+            if profile.main_device.is_some() && profile.main_device != self.prefs.main_device {
+                self.prefs.main_device = profile.main_device.clone();
+                changed = true;
+            }
+            if profile.cue_device.is_some() && profile.cue_device != self.prefs.cue_device {
+                self.prefs.cue_device = profile.cue_device.clone();
+                changed = true;
+            }
+            if profile.theme_preset != self.prefs.theme_preset {
+                self.prefs.theme_preset = profile.theme_preset;
+                self.applied_theme = None;
+            }
+            if changed {
+                self.engine
+                    .set_output_devices(self.prefs.main_device.clone(), self.prefs.cue_device.clone());
+            }
+            self.prefs.save();
+        }
+        self.switch_show_folder(PathBuf::from(&profile.path));
     }
 
     fn open_access_modal(&mut self) {
@@ -1525,7 +1727,113 @@ impl SoundyApp {
             cue_device: self.engine.cue_device().map(str::to_string),
             stop_all_fade: self.prefs.stop_all_fade,
             panic_fade: self.prefs.panic_fade,
+            crossfade_secs: self.prefs.crossfade_secs,
         });
+    }
+
+    fn scan_library_integrity(&self) -> Vec<IntegrityIssue> {
+        let mut issues = Vec::new();
+        let mut missing_refs = 0usize;
+        for scene in &self.scenes {
+            for tid in &scene.tracks {
+                if !self.track_index.contains_key(tid.as_str()) {
+                    missing_refs += 1;
+                }
+            }
+        }
+        if missing_refs > 0 {
+            issues.push(IntegrityIssue {
+                severity: "WARN",
+                title: format!("{missing_refs} missing sound reference(s) in scenes"),
+                detail: "One or more scenes point to audio files that were moved or deleted.".into(),
+                fix_clean_scene_refs: true,
+            });
+        }
+
+        for (tid, slot) in &self.decoded {
+            let name = self
+                .track_index
+                .get(tid)
+                .map(|t| t.name.as_str())
+                .unwrap_or(tid.as_str());
+            match slot {
+                DecodedSlot::Error { message, .. } => {
+                    issues.push(IntegrityIssue {
+                        severity: "ERR",
+                        title: format!("Decode error: {name}"),
+                        detail: message.clone(),
+                        fix_clean_scene_refs: false,
+                    });
+                }
+                DecodedSlot::Ready { decoded, .. } if decoded.max_peak >= 0.99 => {
+                    issues.push(IntegrityIssue {
+                        severity: "HOT",
+                        title: format!("Hot peak ({:.2}) on {name}", decoded.max_peak),
+                        detail: "Lower default pad gain slightly in Edit Sound to avoid clipping.".into(),
+                        fix_clean_scene_refs: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut hk_owners: HashMap<String, String> = HashMap::new();
+        for scene in &self.scenes {
+            if let Some(hk) = scene.hotkey.as_deref().and_then(clean_hotkey) {
+                let key = hk.to_ascii_lowercase();
+                if let Some(prev) = hk_owners.get(&key) {
+                    issues.push(IntegrityIssue {
+                        severity: "WARN",
+                        title: format!("Duplicate hotkey [{hk}]"),
+                        detail: format!("Assigned to both {prev} and scene \"{}\".", scene.name),
+                        fix_clean_scene_refs: false,
+                    });
+                } else {
+                    hk_owners.insert(key, format!("scene \"{}\"", scene.name));
+                }
+            }
+        }
+        for (tid, cfg) in &self.track_config.settings {
+            if let Some(hk) = cfg.hotkey.as_deref().and_then(clean_hotkey) {
+                let label = self
+                    .track_index
+                    .get(tid)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| tid.clone());
+                let key = hk.to_ascii_lowercase();
+                if let Some(prev) = hk_owners.get(&key) {
+                    issues.push(IntegrityIssue {
+                        severity: "WARN",
+                        title: format!("Duplicate hotkey [{hk}]"),
+                        detail: format!("Assigned to both {prev} and sound \"{label}\"."),
+                        fix_clean_scene_refs: false,
+                    });
+                } else {
+                    hk_owners.insert(key, format!("sound \"{label}\""));
+                }
+            }
+        }
+        issues
+    }
+
+    fn clean_missing_scene_refs(&mut self) {
+        let mut next = self.scenes.clone();
+        let mut removed = 0usize;
+        for scene in &mut next {
+            let before = scene.tracks.len();
+            scene.tracks.retain(|id| self.track_index.contains_key(id.as_str()));
+            removed += before - scene.tracks.len();
+        }
+        if removed > 0 {
+            self.save_scenes(next, None);
+            self.integrity_issues = self.scan_library_integrity();
+            self.show_toast(format!("Removed {removed} missing scene link(s)"), false);
+        }
+    }
+
+    fn open_diagnostics(&mut self) {
+        self.integrity_issues = self.scan_library_integrity();
+        self.diagnostics_open = true;
     }
 
     fn preview_cue_track(&mut self, track_id: &str) {
@@ -1611,11 +1919,136 @@ impl SoundyApp {
 
     fn toggle_pad(&mut self, track_id: &str) {
         if self.engine.count_for_track(track_id) > 0 {
+            if self.prefs.double_tap_stop {
+                let is_armed = self
+                    .double_tap_armed
+                    .get(track_id)
+                    .map(|at| at.elapsed() <= Duration::from_secs(2))
+                    .unwrap_or(false);
+                if !is_armed {
+                    self.double_tap_armed
+                        .insert(track_id.to_string(), Instant::now());
+                    let label = self
+                        .track_index
+                        .get(track_id)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| "pad".to_string());
+                    self.show_toast(format!("Tap \"{label}\" again within 2s to stop"), false);
+                    return;
+                }
+            }
+            self.double_tap_armed.remove(track_id);
             self.engine.stop_track(track_id, None);
             self.request_state();
             return;
         }
+        self.double_tap_armed.remove(track_id);
         self.play_track(track_id, None);
+    }
+
+    fn toggle_live_lock(&mut self) {
+        self.prefs.live_lock = !self.prefs.live_lock;
+        if self.persist_prefs {
+            self.prefs.save();
+        }
+        self.show_toast(
+            if self.prefs.live_lock {
+                "LIVE LOCK enabled — layout & edits protected"
+            } else {
+                "Live Lock disabled — editing unlocked"
+            },
+            false,
+        );
+    }
+
+    fn deny_if_locked(&mut self) -> bool {
+        if self.prefs.live_lock {
+            self.show_toast("Live Lock is active — unlock before editing", true);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn go_script_cue(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(cue) = self.cues.get(idx).cloned() else {
+            return;
+        };
+        if cue.crossfade {
+            let fade = self.prefs.crossfade_secs;
+            self.engine.stop_all(fade);
+            if let Some(sid) = cue.scene_id.clone() {
+                self.select_scene(Some(sid));
+            }
+            if let Some(tid) = cue.track_id.as_deref() {
+                self.play_track_with_overrides(tid, None, Some(fade));
+            } else {
+                self.request_state();
+            }
+        } else {
+            if let Some(sid) = cue.scene_id.clone() {
+                self.select_scene(Some(sid));
+            }
+            if let Some(tid) = cue.track_id.as_deref() {
+                self.play_track(tid, None);
+            }
+        }
+        if let Some(page) = cue.pdf_page {
+            self.pdf.goto_page(page, ctx);
+            self.pdf_page_input = page.to_string();
+        }
+        self.go_flash = Some(Instant::now());
+        self.cue_index = if idx + 1 < self.cues.len() {
+            Some(idx + 1)
+        } else {
+            Some(idx)
+        };
+    }
+
+    fn go_next_script_cue(&mut self, ctx: &egui::Context) {
+        if self.cues.is_empty() {
+            return;
+        }
+        let target = self.cue_index.unwrap_or(0).min(self.cues.len() - 1);
+        self.go_script_cue(ctx, target);
+    }
+
+    fn open_cue_editor(&mut self, index: Option<usize>) {
+        if self.deny_if_locked() {
+            return;
+        }
+        let existing = index.and_then(|i| self.cues.get(i).cloned());
+        let next_num = format!("Q{}", self.cues.len() + 1);
+        self.cue_editor = Some(match existing {
+            Some(cue) => CueEditorModal {
+                edit_index: index,
+                id: cue.id,
+                cue_number: cue.cue_number,
+                title: cue.title,
+                note: cue.note,
+                scene_id: cue.scene_id,
+                track_id: cue.track_id,
+                crossfade: cue.crossfade,
+                pdf_page_str: cue.pdf_page.map(|p| p.to_string()).unwrap_or_default(),
+                focus: true,
+            },
+            None => CueEditorModal {
+                edit_index: None,
+                id: format!("cue-{}", random_hex(4)),
+                cue_number: next_num,
+                title: String::new(),
+                note: String::new(),
+                scene_id: self.scene_id.clone(),
+                track_id: None,
+                crossfade: false,
+                pdf_page_str: if self.pdf.path.is_some() {
+                    self.pdf.page.to_string()
+                } else {
+                    String::new()
+                },
+                focus: true,
+            },
+        });
     }
 
     fn panic(&mut self) {
@@ -1750,6 +2183,7 @@ impl SoundyApp {
         if self.persist_prefs {
             self.prefs.master = self.master;
             self.prefs.save();
+            SessionSnapshot::mark_clean();
         }
         self.engine.stop_all(0.02);
         self.engine.stop_all_cues();
@@ -1784,6 +2218,12 @@ impl SoundyApp {
             || self.pair_open
             || self.usb_open
             || self.update_open
+            || self.diagnostics_open
+            || self.shortcuts_open
+            || self.cue_editor.is_some()
+            || self.midi_modal_open
+            || self.midi_guide_open
+            || self.restore_session.is_some()
     }
 
     fn hotkey_conflict(&self, candidate: &str, ignore_scene: Option<&str>, ignore_track: Option<&str>) -> Option<String> {
@@ -1826,8 +2266,8 @@ impl SoundyApp {
         if self.any_modal_open() || ctx.memory(|memory| memory.focused().is_some()) {
             return;
         }
-        let (space, backspace, escape, ctrl_o, ctrl_n, f5, pressed_hk) = ctx.input(|input| {
-            let mut custom_hk: Option<String> = None;
+        let pressed_combos = ctx.input(|input| {
+            let mut out = Vec::new();
             for ev in &input.events {
                 if let egui::Event::Key {
                     key,
@@ -1838,30 +2278,34 @@ impl SoundyApp {
                 } = ev
                 {
                     if let Some(formatted) = format_key_combo(*key, *modifiers) {
-                        custom_hk = Some(formatted);
-                        break;
+                        out.push(formatted);
                     }
                 }
             }
-            (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::Backspace),
-                input.key_pressed(egui::Key::Escape),
-                input.modifiers.ctrl && input.key_pressed(egui::Key::O),
-                input.modifiers.ctrl && input.key_pressed(egui::Key::N),
-                input.key_pressed(egui::Key::F5),
-                custom_hk,
-            )
+            out
         });
-        if escape {
+        if pressed_combos.is_empty() {
+            return;
+        }
+        let sc = self.prefs.shortcuts.clone();
+        let matches = |bound: &str| {
+            let b = bound.trim();
+            !b.is_empty() && pressed_combos.iter().any(|c| c.eq_ignore_ascii_case(b))
+        };
+
+        if matches(&sc.panic) {
             self.panic();
             return;
         }
-        if let Some(hk) = pressed_hk {
+        if matches(&sc.toggle_live_lock) {
+            self.toggle_live_lock();
+            return;
+        }
+        for hk in &pressed_combos {
             if let Some(scene) = self
                 .scenes
                 .iter()
-                .find(|s| s.hotkey.as_deref().map(|k| k.eq_ignore_ascii_case(&hk)).unwrap_or(false))
+                .find(|s| s.hotkey.as_deref().map(|k| k.eq_ignore_ascii_case(hk)).unwrap_or(false))
             {
                 let sid = scene.id.clone();
                 self.select_scene(Some(sid));
@@ -1875,7 +2319,7 @@ impl SoundyApp {
                         .settings
                         .get(&t.id)
                         .and_then(|c| c.hotkey.as_deref())
-                        .map(|k| k.eq_ignore_ascii_case(&hk))
+                        .map(|k| k.eq_ignore_ascii_case(hk))
                         .unwrap_or(false)
                 })
                 .map(|t| t.id)
@@ -1884,16 +2328,24 @@ impl SoundyApp {
                 return;
             }
         }
-        if ctrl_o {
-            self.pick_zip_files();
-        } else if ctrl_n {
-            self.open_scene_editor(None);
-        } else if f5 {
+        if matches(&sc.crossfade_next) {
+            self.crossfade_next(None);
+        } else if matches(&sc.cue_go) && self.script_open && !self.cues.is_empty() {
+            self.go_next_script_cue(ctx);
+        } else if matches(&sc.import_zip) {
+            if !self.deny_if_locked() {
+                self.pick_zip_files();
+            }
+        } else if matches(&sc.new_scene) {
+            if !self.deny_if_locked() {
+                self.open_scene_editor(None);
+            }
+        } else if matches(&sc.refresh_library) {
             self.net.refresh_library();
             self.show_toast("Refreshing library...", false);
-        } else if space {
+        } else if matches(&sc.next_scene) {
             self.next_scene();
-        } else if backspace {
+        } else if matches(&sc.prev_scene) {
             self.previous_scene();
         }
     }
@@ -1941,7 +2393,7 @@ impl SoundyApp {
                         .as_ref()
                         .map(|i| i.library_dir.clone())
                         .unwrap_or_default();
-                    ui.menu_button("Recent Shows", |ui| {
+                    ui.menu_button("Recent Shows & Profiles", |ui| {
                         for show in &recent {
                             let is_cur = !cur_dir.is_empty()
                                 && cur_dir.eq_ignore_ascii_case(&show.path);
@@ -1952,17 +2404,55 @@ impl SoundyApp {
                             };
                             if ui
                                 .button(label)
-                                .on_hover_text(&show.path)
+                                .on_hover_text(format!(
+                                    "{}\nTheme: {}",
+                                    show.path,
+                                    show.theme_preset.label()
+                                ))
                                 .clicked()
                             {
                                 if !is_cur {
-                                    self.switch_show_folder(PathBuf::from(&show.path));
+                                    self.switch_show_profile(show);
                                 }
+                                ui.close();
+                            }
+                        }
+                        if !cur_dir.is_empty() {
+                            ui.separator();
+                            if ui.button("Save current audio & theme to Venue Profile").clicked() {
+                                let name = PathBuf::from(&cur_dir)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "Venue".to_string());
+                                if self.persist_prefs {
+                                    self.prefs.save_current_venue_profile(name, cur_dir.clone());
+                                    self.prefs.save();
+                                }
+                                self.show_toast("Saved library, audio devices & theme to Venue Profile", false);
                                 ui.close();
                             }
                         }
                     });
                 }
+                ui.menu_button("Stage Theme", |ui| {
+                    for preset in [
+                        ThemePreset::AmberStage,
+                        ThemePreset::CyanStudio,
+                        ThemePreset::EmeraldCue,
+                        ThemePreset::HighContrastStage,
+                    ] {
+                        let active = self.prefs.theme_preset == preset;
+                        if ui.selectable_label(active, preset.label()).clicked() {
+                            self.prefs.theme_preset = preset;
+                            self.applied_theme = None;
+                            if self.persist_prefs {
+                                self.prefs.save();
+                            }
+                            ui.close();
+                        }
+                    }
+                });
                 if ui.button("Refresh library   F5").clicked() {
                     self.net.refresh_library();
                     self.show_toast("Refreshing library...", false);
@@ -2048,7 +2538,27 @@ impl SoundyApp {
 
             ui.menu_button("Sounds", |ui| {
                 if ui
-                    .add_enabled(has_custom_order, Button::new("Reset All-Sounds order"))
+                    .checkbox(&mut self.prefs.double_tap_stop, "Double-tap playing pad to stop")
+                    .changed()
+                {
+                    if self.persist_prefs {
+                        self.prefs.save();
+                    }
+                }
+                if ui
+                    .checkbox(&mut self.prefs.live_lock, "Live Lock (prevent edits)")
+                    .changed()
+                {
+                    if self.persist_prefs {
+                        self.prefs.save();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        has_custom_order && !self.prefs.live_lock,
+                        Button::new("Reset All-Sounds order"),
+                    )
                     .clicked()
                 {
                     self.reset_library_order();
@@ -2068,9 +2578,29 @@ impl SoundyApp {
                     self.open_audio_settings();
                     ui.close();
                 }
+                if ui.button("Keyboard shortcuts...").clicked() {
+                    self.shortcuts_open = true;
+                    ui.close();
+                }
+                if ui.button(if self.script_open { "Hide Script & PDF pane" } else { "Show Script & PDF pane" }).clicked() {
+                    self.script_open = !self.script_open;
+                    ui.close();
+                }
+                if ui.button(format!("Crossfade next scene ({:.1}s)", self.prefs.crossfade_secs)).clicked() {
+                    self.crossfade_next(None);
+                    ui.close();
+                }
                 if ui.button("Stop headphone cue (PFL)").clicked() {
                     self.engine.stop_all_cues();
                     self.show_toast("Headphone cue stopped", false);
+                    ui.close();
+                }
+                if ui.button("Diagnostics & integrity...").clicked() {
+                    self.open_diagnostics();
+                    ui.close();
+                }
+                if ui.button("MIDI Learn & Mappings...").clicked() {
+                    self.midi_modal_open = true;
                     ui.close();
                 }
                 ui.separator();
@@ -2091,6 +2621,10 @@ impl SoundyApp {
             ui.menu_button("Phone", |ui| {
                 if ui.button("Connect over USB...").clicked() {
                     self.open_usb();
+                    ui.close();
+                }
+                if ui.button("How to use USB MIDI on Phone...").clicked() {
+                    self.midi_guide_open = true;
                     ui.close();
                 }
                 if ui.button("Pair Wi-Fi / WebUI / QR...").clicked() {
@@ -2190,6 +2724,76 @@ impl SoundyApp {
             };
             if ui.add(small_button(audio_label)).clicked() {
                 self.open_audio_settings();
+            }
+            if ui.add(small_button("Diagnostics")).clicked() {
+                self.open_diagnostics();
+            }
+
+            let lock_btn = Button::new(
+                RichText::new(if self.prefs.live_lock {
+                    "LOCKED"
+                } else {
+                    "Live Lock"
+                })
+                .size(11.0)
+                .strong()
+                .color(if self.prefs.live_lock { AMBER_DARK } else { DIM }),
+            )
+            .fill(if self.prefs.live_lock { AMBER } else { BTN_BG })
+            .stroke(Stroke::new(
+                1.0,
+                if self.prefs.live_lock { AMBER } else { LINE2 },
+            ))
+            .min_size(Vec2::new(0.0, 26.0));
+            if ui
+                .add(lock_btn)
+                .on_hover_text("Protect scenes & sounds from accidental edits or dragging (Ctrl+L)")
+                .clicked()
+            {
+                self.toggle_live_lock();
+            }
+
+            let script_btn = Button::new(
+                RichText::new(if self.script_open {
+                    "Script & PDF: ON"
+                } else {
+                    "Script & PDF"
+                })
+                .size(11.0)
+                .strong()
+                .color(if self.script_open { AMBER } else { TEXT }),
+            )
+            .fill(if self.script_open { AMBER_CHIP_BG } else { BTN_BG })
+            .stroke(Stroke::new(
+                1.0,
+                if self.script_open { AMBER_CHIP_BORDER } else { LINE2 },
+            ))
+            .min_size(Vec2::new(0.0, 26.0));
+            if ui.add(script_btn).clicked() {
+                self.script_open = !self.script_open;
+            }
+
+            let detach_btn = Button::new(
+                RichText::new(if self.detached_pads_open {
+                    "Dock Pads"
+                } else {
+                    "2nd Window"
+                })
+                .size(11.0)
+                .color(if self.detached_pads_open { AMBER } else { TEXT }),
+            )
+            .fill(if self.detached_pads_open { AMBER_CHIP_BG } else { BTN_BG })
+            .stroke(Stroke::new(
+                1.0,
+                if self.detached_pads_open { AMBER_CHIP_BORDER } else { LINE2 },
+            ))
+            .min_size(Vec2::new(0.0, 26.0));
+            if ui
+                .add(detach_btn)
+                .on_hover_text("Pop out the Sound Library / Pads grid into a second window")
+                .clicked()
+            {
+                self.detached_pads_open = !self.detached_pads_open;
             }
 
             if let Some(check) = &self.update_info {
@@ -2315,6 +2919,25 @@ impl SoundyApp {
 
             if secondary_button(ui, "Prev").clicked() {
                 self.previous_scene();
+            }
+            let xfade_btn = Button::new(
+                RichText::new("X-Fade")
+                    .size(11.5)
+                    .strong()
+                    .color(AMBER),
+            )
+            .fill(AMBER_CHIP_BG)
+            .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+            .min_size(Vec2::new(0.0, 36.0));
+            if ui
+                .add_enabled(!self.scenes.is_empty(), xfade_btn)
+                .on_hover_text(format!(
+                    "Fade out playing audio & crossfade to next scene ({:.1}s)",
+                    self.prefs.crossfade_secs
+                ))
+                .clicked()
+            {
+                self.crossfade_next(None);
             }
             let panic_button = Button::new(
                 RichText::new("PANIC  Esc")
@@ -2573,8 +3196,16 @@ impl SoundyApp {
                                     ),
                                     active,
                                     playing,
-                                    Some((is_first, is_last)),
-                                    Some(index),
+                                    if self.prefs.live_lock {
+                                        None
+                                    } else {
+                                        Some((is_first, is_last))
+                                    },
+                                    if self.prefs.live_lock {
+                                        None
+                                    } else {
+                                        Some(index)
+                                    },
                                 );
                                 if let Some(moved) = row.reordered_to {
                                     ctx_action = Some(SceneContextAction::ReorderTo(moved.0, moved.1));
@@ -2592,6 +3223,16 @@ impl SoundyApp {
                                     if ui.button("Select scene").clicked() {
                                         ctx_action =
                                             Some(SceneContextAction::Select(Some(scene.id.clone())));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(format!(
+                                            "Crossfade to scene ({:.1}s)",
+                                            self.prefs.crossfade_secs
+                                        ))
+                                        .clicked()
+                                    {
+                                        ctx_action = Some(SceneContextAction::Crossfade(scene.clone()));
                                         ui.close();
                                     }
                                     if ui.button("Rename scene...").clicked() {
@@ -2676,6 +3317,9 @@ impl SoundyApp {
                 if let Some(act) = ctx_action {
                     match act {
                         SceneContextAction::Select(id) => self.select_scene(id),
+                        SceneContextAction::Crossfade(scene) => {
+                            self.crossfade_to_scene(Some(scene.id), self.prefs.crossfade_secs);
+                        }
                         SceneContextAction::Rename(scene) => self.open_rename_scene(&scene),
                         SceneContextAction::Edit(scene) => self.open_scene_editor(Some(&scene)),
                         SceneContextAction::Move(id, delta, None) => self.move_scene(&id, delta),
@@ -2934,6 +3578,11 @@ impl SoundyApp {
                                 track: track.clone(),
                                 status,
                                 playing: live_ids.contains(&track.id),
+                                armed_stop: self
+                                    .double_tap_armed
+                                    .get(&track.id)
+                                    .map(|at| at.elapsed() <= Duration::from_secs(2))
+                                    .unwrap_or(false),
                                 duration,
                                 defaults: self
                                     .track_config
@@ -2980,7 +3629,7 @@ impl SoundyApp {
                         let scenes_list = self.scenes.clone();
                         let active_scene_id = active_scene.as_ref().map(|s| s.id.clone());
                         let active_scene_name = active_scene.as_ref().map(|s| s.name.clone());
-                        let can_reorder = query.is_empty();
+                        let can_reorder = query.is_empty() && !self.prefs.live_lock;
                         let has_custom_order = !self.track_config.order.is_empty();
                         let total_pads = pads.len();
                         let scroll_h = ui.available_height().max(60.0);
@@ -3047,6 +3696,19 @@ impl SoundyApp {
                                                         track.id.clone(),
                                                         None,
                                                         2.0,
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .button(format!(
+                                                        "Crossfade into sound ({:.1}s)",
+                                                        self.prefs.crossfade_secs
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    pad_action = Some(PadContextAction::CrossfadeInto(
+                                                        track.id.clone(),
+                                                        self.prefs.crossfade_secs,
                                                     ));
                                                     ui.close();
                                                 }
@@ -3240,6 +3902,9 @@ impl SoundyApp {
                                 PadContextAction::FadeIn(id, force_loop, secs) => {
                                     self.play_track_with_overrides(&id, force_loop, Some(secs));
                                 }
+                                PadContextAction::CrossfadeInto(id, secs) => {
+                                    self.crossfade_to_track(&id, None, secs);
+                                }
                                 PadContextAction::FadeOut(id, secs) => {
                                     self.engine.stop_track(&id, Some(secs));
                                     self.request_state();
@@ -3346,6 +4011,10 @@ impl SoundyApp {
                         pos: self.engine.position(inst.iid),
                         peak: inst.peak,
                         pending_delay: inst.pending_delay,
+                        peaks: match self.decoded.get(&inst.track_id) {
+                            Some(DecodedSlot::Ready { decoded, .. }) => Some(decoded.peaks.clone()),
+                            _ => None,
+                        },
                     })
                     .collect();
 
@@ -3430,7 +4099,7 @@ impl SoundyApp {
                                                 0.0
                                             };
                                             let (bar_hit, bar_resp) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 14.0),
+                                                Vec2::new(ui.available_width(), 16.0),
                                                 Sense::click_and_drag(),
                                             );
                                             if (bar_resp.clicked() || bar_resp.dragged()) && row.duration > 0.0 {
@@ -3441,7 +4110,7 @@ impl SoundyApp {
                                             }
                                             let bar_rect = egui::Rect::from_center_size(
                                                 bar_hit.center(),
-                                                Vec2::new(bar_hit.width(), 6.0),
+                                                Vec2::new(bar_hit.width(), 12.0),
                                             );
                                             let painter = ui.painter();
                                             painter.rect_filled(
@@ -3449,7 +4118,22 @@ impl SoundyApp {
                                                 CornerRadius::same(3),
                                                 INPUT_BG,
                                             );
-                                            if ratio > 0.0 {
+                                            if let Some(peaks) = &row.peaks {
+                                                let n = peaks.len().max(1);
+                                                let step = bar_rect.width() / n as f32;
+                                                let bar_w = (step - 1.0).max(1.0);
+                                                let play_x = bar_rect.left() + bar_rect.width() * ratio;
+                                                for (idx, &amp) in peaks.iter().enumerate() {
+                                                    let x = bar_rect.left() + idx as f32 * step;
+                                                    let h = (bar_rect.height() * amp.clamp(0.14, 1.0)).max(2.0);
+                                                    let r = egui::Rect::from_center_size(
+                                                        egui::pos2(x + bar_w * 0.5, bar_rect.center().y),
+                                                        Vec2::new(bar_w, h),
+                                                    );
+                                                    let col = if x <= play_x { AMBER } else { LINE_HOVER };
+                                                    painter.rect_filled(r, CornerRadius::same(1), col);
+                                                }
+                                            } else if ratio > 0.0 {
                                                 let width = bar_rect.width() * ratio;
                                                 let fill = egui::Rect::from_min_size(
                                                     bar_rect.min,
@@ -3461,12 +4145,14 @@ impl SoundyApp {
                                                     AMBER,
                                                 );
                                             }
-                                            if row.duration > 0.0 && (bar_resp.hovered() || bar_resp.dragged()) {
+                                            if row.duration > 0.0 {
                                                 let knob_x = bar_rect.left() + bar_rect.width() * ratio;
-                                                painter.circle_filled(
-                                                    egui::pos2(knob_x, bar_hit.center().y),
-                                                    5.0,
-                                                    AMBER_HOVER,
+                                                painter.line_segment(
+                                                    [
+                                                        egui::pos2(knob_x, bar_rect.top()),
+                                                        egui::pos2(knob_x, bar_rect.bottom()),
+                                                    ],
+                                                    Stroke::new(1.5, TEXT),
                                                 );
                                             }
                                             ui.add_space(2.0);
@@ -4344,6 +5030,45 @@ impl SoundyApp {
                         &mut state.listening_hotkey,
                         hk_conflict.as_deref(),
                     );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Category:").size(10.5).color(DIM));
+                        for (cat, lbl) in [
+                            (PadCategory::Default, "None"),
+                            (PadCategory::Music, "Music"),
+                            (PadCategory::Sfx, "SFX"),
+                            (PadCategory::Ambience, "Ambience"),
+                            (PadCategory::Voice, "Voice"),
+                        ] {
+                            ui.selectable_value(&mut state.category, cat, lbl);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Pad color:").size(10.5).color(DIM));
+                        if ui.selectable_label(state.color.is_none(), "Default").clicked() {
+                            state.color = None;
+                        }
+                        for (rgb, name) in [
+                            ([0x3b, 0x82, 0xf6], "Blue"),
+                            ([0xe8, 0x9b, 0x3c], "Amber"),
+                            ([0x22, 0xc5, 0x5e], "Green"),
+                            ([0xa8, 0x55, 0xf7], "Violet"),
+                            ([0xef, 0x44, 0x44], "Red"),
+                        ] {
+                            let is_sel = state.color == Some(rgb);
+                            let swatch = Button::new(RichText::new(name).size(10.5).color(TEXT))
+                                .fill(Color32::from_rgb(rgb[0] / 3, rgb[1] / 3, rgb[2] / 3))
+                                .stroke(Stroke::new(
+                                    if is_sel { 2.0 } else { 1.0 },
+                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                ))
+                                .small();
+                            if ui.add(swatch).clicked() {
+                                state.color = Some(rgb);
+                            }
+                        }
+                    });
 
                     if !scenes_snapshot.is_empty() {
                         ui.add_space(8.0);
@@ -4418,6 +5143,9 @@ impl SoundyApp {
                     duck_role: Some(state.duck_role),
                     duck_depth: Some(state.duck_depth),
                     hotkey: Some(state.hotkey.clone()),
+                    category: Some(state.category),
+                    color: state.color,
+                    clear_color: state.color.is_none(),
                 },
             );
             return;
@@ -4615,18 +5343,28 @@ impl SoundyApp {
                                 .active_device
                                 .as_deref()
                                 .unwrap_or("No USB MIDI port active");
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format!(
-                                        "USB MIDI Bridge: {}  (Rx {}, Tx {})",
-                                        midi_title, midi_summary.rx_count, midi_summary.tx_count
-                                    ))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(midi_col),
-                                )
-                                .wrap(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!(
+                                            "USB MIDI Bridge: {}  (Rx {}, Tx {})",
+                                            midi_title, midi_summary.rx_count, midi_summary.tx_count
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(midi_col),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(small_button("Phone MIDI Guide")).clicked() {
+                                        self.midi_guide_open = true;
+                                    }
+                                    if ui.add(small_button("MIDI Learn...")).clicked() {
+                                        self.midi_modal_open = true;
+                                    }
+                                });
+                            });
                             ui.add(
                                 Label::new(
                                     RichText::new(
@@ -5314,7 +6052,13 @@ impl SoundyApp {
         let mut cancel = false;
         let mut refresh = false;
         let mut stop_cue = false;
-        let (modal_w, modal_h) = modal_bounds(ctx, 480.0);
+        let mut test_main = false;
+        let mut test_cue = false;
+        let main_rate = self.engine.telemetry.main_sample_rate;
+        let main_ch = self.engine.telemetry.main_channels;
+        let cue_rate = self.engine.telemetry.cue_sample_rate;
+        let cue_ch = self.engine.telemetry.cue_channels;
+        let (modal_w, modal_h) = modal_bounds(ctx, 500.0);
         let modal = egui::Modal::new(egui::Id::unique("audio_settings")).show(ctx, |ui| {
             ui.set_width(modal_w);
             ui.set_max_height(modal_h);
@@ -5339,9 +6083,23 @@ impl SoundyApp {
                 .max_height((modal_h - 90.0).max(160.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.add(Label::new(
-                        RichText::new("Main Show Output").size(11.0).strong().color(DIM),
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("Main Show Output").size(11.0).strong().color(DIM),
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(small_button("Test Main")).clicked() {
+                                test_main = true;
+                            }
+                            if main_rate > 0 {
+                                ui.add(Label::new(
+                                    RichText::new(format!("{main_rate} Hz · {main_ch} ch"))
+                                        .size(10.0)
+                                        .color(DIM2),
+                                ));
+                            }
+                        });
+                    });
                     let main_label = state
                         .main_device
                         .as_deref()
@@ -5356,9 +6114,23 @@ impl SoundyApp {
                             }
                         });
                     ui.add_space(10.0);
-                    ui.add(Label::new(
-                        RichText::new("Headphone Preview Cue (PFL)").size(11.0).strong().color(DIM),
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(
+                            RichText::new("Headphone Preview Cue (PFL)").size(11.0).strong().color(DIM),
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(small_button("Test PFL")).clicked() {
+                                test_cue = true;
+                            }
+                            if cue_rate > 0 {
+                                ui.add(Label::new(
+                                    RichText::new(format!("{cue_rate} Hz · {cue_ch} ch"))
+                                        .size(10.0)
+                                        .color(DIM2),
+                                ));
+                            }
+                        });
+                    });
                     let cue_label = state
                         .cue_device
                         .as_deref()
@@ -5407,6 +6179,14 @@ impl SoundyApp {
                                 .fixed_decimals(2),
                         );
                     });
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(RichText::new("Crossfade duration").size(11.0).color(DIM)));
+                        ui.add(
+                            Slider::new(&mut state.crossfade_secs, 0.1..=10.0)
+                                .suffix("s")
+                                .fixed_decimals(2),
+                        );
+                    });
                 });
             ui.add_space(8.0);
             ui.separator();
@@ -5429,6 +6209,30 @@ impl SoundyApp {
             self.engine.stop_all_cues();
             self.show_toast("Headphone cue stopped", false);
         }
+        if test_main || test_cue {
+            let devices_changed = state.main_device != self.prefs.main_device
+                || state.cue_device != self.prefs.cue_device;
+            if devices_changed {
+                self.prefs.main_device = state.main_device.clone();
+                self.prefs.cue_device = state.cue_device.clone();
+                if self.persist_prefs {
+                    self.prefs.save();
+                }
+                self.engine
+                    .set_output_devices(state.main_device.clone(), state.cue_device.clone());
+            }
+            if test_main {
+                if self.engine.play_test_chime(false) {
+                    self.show_toast("Played test chime on Main Out", false);
+                } else {
+                    self.show_toast("Main audio device unavailable", true);
+                }
+            } else if self.engine.play_test_chime(true) {
+                self.show_toast("Played test chime on PFL Headphone Out", false);
+            } else {
+                self.show_toast("Select a Headphone Cue (PFL) device first", true);
+            }
+        }
         if apply {
             let devices_changed = state.main_device != self.prefs.main_device
                 || state.cue_device != self.prefs.cue_device;
@@ -5436,6 +6240,7 @@ impl SoundyApp {
             self.prefs.cue_device = state.cue_device.clone();
             self.prefs.stop_all_fade = state.stop_all_fade.clamp(0.0, 10.0);
             self.prefs.panic_fade = state.panic_fade.clamp(0.0, 10.0);
+            self.prefs.crossfade_secs = state.crossfade_secs.clamp(0.1, 10.0);
             if self.persist_prefs {
                 self.prefs.save();
             }
@@ -5453,6 +6258,764 @@ impl SoundyApp {
         self.audio_settings = Some(state);
     }
 
+    fn diagnostics_modal(&mut self, ctx: &egui::Context) {
+        if !self.diagnostics_open {
+            return;
+        }
+        let mut close = false;
+        let mut rescan = false;
+        let mut clean_refs = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 560.0);
+        let telem = self.engine.telemetry.clone();
+        let issues = self.integrity_issues.clone();
+        let main_dev = self
+            .engine
+            .main_device()
+            .unwrap_or("System Default")
+            .to_string();
+        let cue_dev = self.engine.cue_device().unwrap_or("Disabled").to_string();
+        let mixer_clients = self.mixers;
+        let midi_status = self
+            .midi_summary
+            .active_device
+            .as_deref()
+            .unwrap_or("None")
+            .to_string();
+
+        let modal = egui::Modal::new(egui::Id::unique("diagnostics_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Re-scan Integrity")).clicked() {
+                        rescan = true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(
+                            RichText::new("Audio Diagnostics & Library Integrity")
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT),
+                        ));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+
+            ScrollArea::vertical()
+                .id_salt("diagnostics_scroll")
+                .max_height((modal_h - 86.0).max(180.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(PANEL2)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(Label::new(
+                                RichText::new("LIVE ENGINE HEALTH").size(10.5).strong().color(DIM),
+                            ));
+                            ui.add_space(4.0);
+                            Grid::new("diag_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Main Output:").size(11.0).color(DIM));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{main_dev} ({} Hz, {} ch)",
+                                            telem.main_sample_rate, telem.main_channels
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT),
+                                    );
+                                    ui.end_row();
+                                    ui.label(RichText::new("PFL Cue Out:").size(11.0).color(DIM));
+                                    ui.label(
+                                        RichText::new(if telem.cue_sample_rate > 0 {
+                                            format!(
+                                                "{cue_dev} ({} Hz, {} ch)",
+                                                telem.cue_sample_rate, telem.cue_channels
+                                            )
+                                        } else {
+                                            cue_dev
+                                        })
+                                        .size(11.0)
+                                        .color(TEXT),
+                                    );
+                                    ui.end_row();
+                                    ui.label(RichText::new("Voices / Clips:").size(11.0).color(DIM));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} active, {} fading  |  {} clip event(s)",
+                                            telem.active_voices, telem.dying_voices, telem.clip_count
+                                        ))
+                                        .size(11.0)
+                                        .color(if telem.clip_count > 0 { AMBER } else { TEXT }),
+                                    );
+                                    ui.end_row();
+                                    ui.label(RichText::new("Mix Tick Latency:").size(11.0).color(DIM));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.2} ms avg  |  {:.2} ms peak",
+                                            telem.tick_ms_avg, telem.tick_ms_max
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT),
+                                    );
+                                    ui.end_row();
+                                    ui.label(RichText::new("Connections:").size(11.0).color(DIM));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{mixer_clients} remote mixer(s)  |  MIDI: {midi_status}"
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT),
+                                    );
+                                    ui.end_row();
+                                });
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(
+                            RichText::new(format!("LIBRARY INTEGRITY ({})", issues.len()))
+                                .size(10.5)
+                                .strong()
+                                .color(DIM),
+                        ));
+                        if issues.iter().any(|i| i.fix_clean_scene_refs) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_primary_button("Clean missing refs")).clicked() {
+                                    clean_refs = true;
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if issues.is_empty() {
+                        ui.label(
+                            RichText::new("No broken files, missing scene links, clipping tracks, or hotkey conflicts found.")
+                                .size(11.0)
+                                .color(GREEN),
+                        );
+                    } else {
+                        for issue in &issues {
+                            Frame::new()
+                                .fill(PANEL2)
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let sev_col = match issue.severity {
+                                        "ERR" => RED_SOFT,
+                                        "HOT" => AMBER,
+                                        _ => AMBER_HOVER,
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("[{}]", issue.severity))
+                                                .size(10.5)
+                                                .strong()
+                                                .color(sev_col),
+                                        );
+                                        ui.label(
+                                            RichText::new(&issue.title).size(11.0).strong().color(TEXT),
+                                        );
+                                    });
+                                    ui.add(
+                                        Label::new(RichText::new(&issue.detail).size(10.5).color(DIM))
+                                            .wrap(),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.add(Label::new(
+                        RichText::new("RECENT EVENT LOG").size(10.5).strong().color(DIM),
+                    ));
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(INPUT_BG)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if self.logs.is_empty() {
+                                ui.label(RichText::new("No events recorded yet.").size(10.5).color(DIM2));
+                            } else {
+                                for line in self.logs.iter().rev().take(40) {
+                                    ui.add(Label::new(RichText::new(line).size(10.5).color(DIM)).wrap());
+                                }
+                            }
+                        });
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if rescan {
+            self.integrity_issues = self.scan_library_integrity();
+        }
+        if clean_refs {
+            self.clean_missing_scene_refs();
+        }
+        if close || modal.should_close() {
+            self.diagnostics_open = false;
+        }
+    }
+
+    fn script_pdf_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let full = ui.available_size();
+        let inner = Vec2::new((full.x - 20.0).max(260.0), (full.y - 20.0).max(160.0));
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(theme::RADIUS_PANEL))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_size(inner);
+                ui.set_max_size(inner);
+
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(
+                        RichText::new("SHOW SCRIPT & PDF").size(10.5).strong().color(DIM),
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(small_button("Close")).clicked() {
+                            self.script_open = false;
+                        }
+                        if ui
+                            .selectable_label(self.script_mode == ScriptPaneMode::PdfOnly, "PDF")
+                            .clicked()
+                        {
+                            self.script_mode = ScriptPaneMode::PdfOnly;
+                        }
+                        if ui
+                            .selectable_label(self.script_mode == ScriptPaneMode::CuesOnly, "Cues")
+                            .clicked()
+                        {
+                            self.script_mode = ScriptPaneMode::CuesOnly;
+                        }
+                        if ui
+                            .selectable_label(self.script_mode == ScriptPaneMode::Split, "Split")
+                            .clicked()
+                        {
+                            self.script_mode = ScriptPaneMode::Split;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                let show_cues = matches!(self.script_mode, ScriptPaneMode::Split | ScriptPaneMode::CuesOnly);
+                let show_pdf = matches!(self.script_mode, ScriptPaneMode::Split | ScriptPaneMode::PdfOnly);
+                let total_h = ui.available_height().max(120.0);
+                let cues_h = if show_pdf && show_cues {
+                    (total_h * 0.44).max(140.0)
+                } else {
+                    total_h
+                };
+
+                if show_cues {
+                    let mut go_idx: Option<usize> = None;
+                    let mut edit_idx: Option<usize> = None;
+                    let mut del_idx: Option<usize> = None;
+                    let mut move_cue: Option<(usize, i32)> = None;
+                    let active_cue = self.cue_index;
+
+                    ui.horizontal(|ui| {
+                        let next_lbl = active_cue
+                            .and_then(|i| self.cues.get(i))
+                            .or_else(|| self.cues.first())
+                            .map(|c| format!("GO: {}", shorten(&c.title, 18)))
+                            .unwrap_or_else(|| "GO CUE".to_string());
+                        if ui
+                            .add_enabled(!self.cues.is_empty(), small_primary_button(&next_lbl))
+                            .clicked()
+                        {
+                            go_idx = Some(active_cue.unwrap_or(0).min(self.cues.len().saturating_sub(1)));
+                        }
+                        if ui
+                            .add_enabled(!self.prefs.live_lock, small_button("+ Cue"))
+                            .clicked()
+                        {
+                            self.open_cue_editor(None);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let list_h = (cues_h - 36.0).max(80.0);
+                    ScrollArea::vertical()
+                        .id_salt("script_cues_scroll")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.cues.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new("No script cues yet. Click + Cue to build your numbered run-of-show cue list.")
+                                        .size(11.0)
+                                        .color(DIM2),
+                                );
+                            }
+                            let total_cues = self.cues.len();
+                            for (i, cue) in self.cues.iter().enumerate() {
+                                let is_cur = active_cue == Some(i);
+                                Frame::new()
+                                    .fill(if is_cur { AMBER_ROW_BG } else { PANEL2 })
+                                    .stroke(Stroke::new(1.0, if is_cur { AMBER_ROW_BORDER } else { LINE }))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&cue.cue_number)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(AMBER),
+                                            );
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&cue.title)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(TEXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.add(small_button("Go")).clicked() {
+                                                    go_idx = Some(i);
+                                                }
+                                                if !self.prefs.live_lock {
+                                                    if ui.add(small_button("Del")).clicked() {
+                                                        del_idx = Some(i);
+                                                    }
+                                                    if ui.add(small_button("Edit")).clicked() {
+                                                        edit_idx = Some(i);
+                                                    }
+                                                    if i + 1 < total_cues && ui.add(small_button("v")).clicked() {
+                                                        move_cue = Some((i, 1));
+                                                    }
+                                                    if i > 0 && ui.add(small_button("^")).clicked() {
+                                                        move_cue = Some((i, -1));
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        if !cue.note.is_empty() || cue.pdf_page.is_some() || cue.crossfade {
+                                            ui.horizontal_wrapped(|ui| {
+                                                if cue.crossfade {
+                                                    ui.label(RichText::new("X-FADE").size(9.5).strong().color(AMBER));
+                                                }
+                                                if let Some(p) = cue.pdf_page {
+                                                    ui.label(RichText::new(format!("PDF p.{p}")).size(9.5).color(GREEN));
+                                                }
+                                                if !cue.note.is_empty() {
+                                                    ui.label(RichText::new(&cue.note).size(10.5).color(DIM));
+                                                }
+                                            });
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+
+                    if let Some(idx) = go_idx {
+                        self.go_script_cue(ctx, idx);
+                    }
+                    if let Some(idx) = edit_idx {
+                        self.open_cue_editor(Some(idx));
+                    }
+                    if let Some(idx) = del_idx {
+                        if !self.deny_if_locked() && idx < self.cues.len() {
+                            self.cues.remove(idx);
+                            let next = self.cues.clone();
+                            self.net.put_cues(next);
+                        }
+                    }
+                    if let Some((idx, delta)) = move_cue {
+                        let target = idx as i32 + delta;
+                        if !self.deny_if_locked() && target >= 0 && (target as usize) < self.cues.len() {
+                            self.cues.swap(idx, target as usize);
+                            let next = self.cues.clone();
+                            self.net.put_cues(next);
+                        }
+                    }
+                    if show_pdf {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+                }
+
+                if show_pdf {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(small_primary_button("Load .pdf")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Script PDF", &["pdf"])
+                                .pick_file()
+                            {
+                                self.prefs.script_pdf_path = Some(path.to_string_lossy().to_string());
+                                if self.persist_prefs {
+                                    self.prefs.save();
+                                }
+                                self.pdf.open_file(path, ctx);
+                                self.pdf_page_input = "1".to_string();
+                            }
+                        }
+                        if self.pdf.path.is_some() {
+                            if ui.add_enabled(self.pdf.page > 1, small_button("<")).clicked() {
+                                let p = self.pdf.page.saturating_sub(1);
+                                self.pdf.goto_page(p, ctx);
+                                self.pdf_page_input = p.to_string();
+                            }
+                            let page_edit = ui.add(
+                                TextEdit::singleline(&mut self.pdf_page_input).desired_width(34.0),
+                            );
+                            if page_edit.lost_focus() {
+                                if let Ok(p) = self.pdf_page_input.trim().parse::<u32>() {
+                                    self.pdf.goto_page(p, ctx);
+                                    self.pdf_page_input = self.pdf.page.to_string();
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!("/ {}", self.pdf.total_pages.max(1)))
+                                    .size(10.5)
+                                    .color(DIM),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.pdf.total_pages == 0 || self.pdf.page < self.pdf.total_pages,
+                                    small_button(">"),
+                                )
+                                .clicked()
+                            {
+                                let p = self.pdf.page + 1;
+                                self.pdf.goto_page(p, ctx);
+                                self.pdf_page_input = p.to_string();
+                            }
+                            if ui.add(small_button("-")).clicked() {
+                                self.pdf.set_zoom(self.pdf.zoom_pct.saturating_sub(15), ctx);
+                            }
+                            ui.label(RichText::new(format!("{}%", self.pdf.zoom_pct)).size(10.0).color(DIM2));
+                            if ui.add(small_button("+")).clicked() {
+                                self.pdf.set_zoom(self.pdf.zoom_pct.saturating_add(15), ctx);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let pdf_h = ui.available_height().max(100.0);
+                    ScrollArea::both()
+                        .id_salt("pdf_viewer_scroll")
+                        .max_height(pdf_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(err) = &self.pdf.error {
+                                ui.label(RichText::new(err).size(11.0).color(RED_SOFT));
+                            } else if self.pdf.loading && self.pdf.texture.is_none() {
+                                ui.label(RichText::new("Rendering PDF page...").size(11.0).color(AMBER));
+                            } else if let Some(tex) = &self.pdf.texture {
+                                let avail_w = (ui.available_width() - 6.0).max(160.0);
+                                let tex_size = tex.resolution_vec2();
+                                let aspect = if tex_size.x > 0.0 { tex_size.y / tex_size.x } else { 1.4 };
+                                let draw_w = avail_w * (self.pdf.zoom_pct as f32 / 100.0);
+                                let draw_size = Vec2::new(draw_w, draw_w * aspect);
+                                ui.image(egui::load::SizedTexture::new(tex.id(), draw_size));
+                            } else {
+                                ui.add_space(16.0);
+                                ui.label(
+                                    RichText::new("Load a show script or cue sheet PDF to read alongside your pads.")
+                                        .size(11.0)
+                                        .color(DIM2),
+                                );
+                            }
+                        });
+                }
+            });
+    }
+
+    fn cue_editor_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.cue_editor.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 480.0);
+        let modal = egui::Modal::new(egui::Id::unique("cue_editor")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.add(Label::new(
+                RichText::new(if state.edit_index.is_some() { "Edit Script Cue" } else { "New Script Cue" })
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT),
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Cue #").size(11.0).color(DIM));
+                ui.add(TextEdit::singleline(&mut state.cue_number).desired_width(64.0));
+                ui.label(RichText::new("Title").size(11.0).color(DIM));
+                let title_resp = ui.add(
+                    TextEdit::singleline(&mut state.title)
+                        .hint_text("e.g. Opening Blackout")
+                        .desired_width((ui.available_width() - 8.0).max(120.0)),
+                );
+                if state.focus {
+                    title_resp.request_focus();
+                    state.focus = false;
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Script / Operator Note").size(11.0).color(DIM));
+            ui.add(
+                TextEdit::multiline(&mut state.note)
+                    .desired_rows(2)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new("Target Scene (optional)").size(11.0).color(DIM));
+            let scene_lbl = state
+                .scene_id
+                .as_ref()
+                .and_then(|sid| self.scenes.iter().find(|s| &s.id == sid).map(|s| s.name.as_str()))
+                .unwrap_or("None (keep current)");
+            egui::ComboBox::from_id_salt("cue_scene_pick")
+                .selected_text(scene_lbl)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.scene_id, None, "None (keep current)");
+                    for sc in &self.scenes {
+                        ui.selectable_value(&mut state.scene_id, Some(sc.id.clone()), &sc.name);
+                    }
+                });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Trigger Sound (optional)").size(11.0).color(DIM));
+            let track_lbl = state
+                .track_id
+                .as_ref()
+                .and_then(|tid| self.track_index.get(tid).map(|t| t.name.as_str()))
+                .unwrap_or("None (scene switch only)");
+            egui::ComboBox::from_id_salt("cue_track_pick")
+                .selected_text(track_lbl)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.track_id, None, "None (scene switch only)");
+                    for tr in &self.library {
+                        ui.selectable_value(&mut state.track_id, Some(tr.id.clone()), &tr.name);
+                    }
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut state.crossfade, "Crossfade active audio");
+                ui.add_space(12.0);
+                ui.label(RichText::new("Jump PDF to page:").size(11.0).color(DIM));
+                ui.add(TextEdit::singleline(&mut state.pdf_page_str).desired_width(48.0));
+            });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Save Cue")).clicked() {
+                        save = true;
+                    }
+                    if ui.add(small_button("Cancel")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        });
+
+        if save {
+            let cue = ScriptCue {
+                id: state.id,
+                cue_number: state.cue_number,
+                title: state.title,
+                note: state.note,
+                scene_id: state.scene_id,
+                track_id: state.track_id,
+                crossfade: state.crossfade,
+                pdf_page: state.pdf_page_str.trim().parse::<u32>().ok().filter(|&p| p > 0),
+            };
+            if let Some(idx) = state.edit_index {
+                if idx < self.cues.len() {
+                    self.cues[idx] = cue;
+                }
+            } else {
+                self.cues.push(cue);
+            }
+            let next = self.cues.clone();
+            self.net.put_cues(next);
+            return;
+        }
+        if cancel || modal.should_close() {
+            return;
+        }
+        self.cue_editor = Some(state);
+    }
+
+    fn shortcuts_modal(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_open {
+            return;
+        }
+        if let Some(slot_idx) = self.shortcut_listening {
+            let captured = ctx.input(|input| {
+                for ev in &input.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if let Some(combo) = format_key_combo(*key, *modifiers) {
+                            return Some(combo);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(combo) = captured {
+                match slot_idx {
+                    0 => self.prefs.shortcuts.next_scene = combo,
+                    1 => self.prefs.shortcuts.prev_scene = combo,
+                    2 => self.prefs.shortcuts.crossfade_next = combo,
+                    3 => self.prefs.shortcuts.panic = combo,
+                    4 => self.prefs.shortcuts.cue_go = combo,
+                    5 => self.prefs.shortcuts.toggle_live_lock = combo,
+                    6 => self.prefs.shortcuts.new_scene = combo,
+                    7 => self.prefs.shortcuts.import_zip = combo,
+                    8 => self.prefs.shortcuts.refresh_library = combo,
+                    _ => {}
+                }
+                self.shortcut_listening = None;
+                if self.persist_prefs {
+                    self.prefs.save();
+                }
+            }
+        }
+
+        let mut close = false;
+        let mut reset_defaults = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 500.0);
+        let modal = egui::Modal::new(egui::Id::unique("shortcuts_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new("Keyboard Shortcuts").size(15.5).strong().color(TEXT),
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Reset defaults")).clicked() {
+                        reset_defaults = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let entries: [(&str, String); 9] = [
+                ("Next Scene", self.prefs.shortcuts.next_scene.clone()),
+                ("Previous Scene", self.prefs.shortcuts.prev_scene.clone()),
+                ("Crossfade Next Scene", self.prefs.shortcuts.crossfade_next.clone()),
+                ("Panic (Fade Out All)", self.prefs.shortcuts.panic.clone()),
+                ("Go Next Script Cue (when open)", self.prefs.shortcuts.cue_go.clone()),
+                ("Toggle Live Lock", self.prefs.shortcuts.toggle_live_lock.clone()),
+                ("New Scene", self.prefs.shortcuts.new_scene.clone()),
+                ("Import .zip", self.prefs.shortcuts.import_zip.clone()),
+                ("Refresh Library", self.prefs.shortcuts.refresh_library.clone()),
+            ];
+
+            ScrollArea::vertical()
+                .id_salt("shortcuts_scroll")
+                .max_height((modal_h - 90.0).max(160.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (idx, (label, binding)) in entries.into_iter().enumerate() {
+                        let is_listening = self.shortcut_listening == Some(idx);
+                        Frame::new()
+                            .fill(PANEL2)
+                            .stroke(Stroke::new(1.0, if is_listening { AMBER } else { LINE }))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).size(11.5).color(TEXT));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(small_button("Clear")).clicked() {
+                                            match idx {
+                                                0 => self.prefs.shortcuts.next_scene.clear(),
+                                                1 => self.prefs.shortcuts.prev_scene.clear(),
+                                                2 => self.prefs.shortcuts.crossfade_next.clear(),
+                                                3 => self.prefs.shortcuts.panic.clear(),
+                                                4 => self.prefs.shortcuts.cue_go.clear(),
+                                                5 => self.prefs.shortcuts.toggle_live_lock.clear(),
+                                                6 => self.prefs.shortcuts.new_scene.clear(),
+                                                7 => self.prefs.shortcuts.import_zip.clear(),
+                                                8 => self.prefs.shortcuts.refresh_library.clear(),
+                                                _ => {}
+                                            }
+                                            self.shortcut_listening = None;
+                                            if self.persist_prefs {
+                                                self.prefs.save();
+                                            }
+                                        }
+                                        let btn_lbl = if is_listening {
+                                            "Press keys...".to_string()
+                                        } else if binding.is_empty() {
+                                            "Unbound".to_string()
+                                        } else {
+                                            binding
+                                        };
+                                        if ui.add(small_button(&btn_lbl)).clicked() {
+                                            self.shortcut_listening = if is_listening { None } else { Some(idx) };
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Done")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if reset_defaults {
+            self.prefs.shortcuts = ShortcutMap::default();
+            self.shortcut_listening = None;
+            if self.persist_prefs {
+                self.prefs.save();
+            }
+        }
+        if close || modal.should_close() {
+            self.shortcuts_open = false;
+            self.shortcut_listening = None;
+        }
+    }
+
     fn drain_midi(&mut self) {
         let mut packets = Vec::new();
         if let Some(rx) = &self.midi_rx {
@@ -5467,34 +7030,493 @@ impl SoundyApp {
             match pkt {
                 MidiPacket::Command(cmd) => self.handle_command(cmd),
                 MidiPacket::ControlChange {
-                    controller: 7,
+                    channel,
+                    controller,
                     value,
-                    ..
                 } => {
-                    self.set_master((value as f32 / 127.0).clamp(0.0, 1.0));
-                }
-                MidiPacket::ControlChange {
-                    controller: ctrl @ 16..=23,
-                    value,
-                    ..
-                } => {
-                    let slot = (ctrl - 16) as usize;
-                    if let Some(iid) = self.engine.list().get(slot).map(|inst| inst.iid) {
-                        let gain = (value as f32 / 127.0) * theme::TRACK_GAIN_MAX;
-                        self.engine.set_gain(iid, gain);
-                        self.request_state();
+                    self.last_midi_seen = Some(format!("Ch {} CC {} = {}", channel + 1, controller, value));
+                    if let Some(target) = self.midi_learn_target.take() {
+                        self.save_midi_binding(channel, MidiSourceKind::Cc, controller, target);
+                        continue;
+                    }
+                    if let Some(target) = self.lookup_midi_binding(channel, MidiSourceKind::Cc, controller) {
+                        self.execute_midi_target(&target, value);
+                        continue;
+                    }
+                    if controller == 7 {
+                        self.set_master((value as f32 / 127.0).clamp(0.0, 1.0));
+                    } else if (16..=23).contains(&controller) {
+                        let slot = (controller - 16) as usize;
+                        if let Some(iid) = self.engine.list().get(slot).map(|inst| inst.iid) {
+                            let gain = (value as f32 / 127.0) * theme::TRACK_GAIN_MAX;
+                            self.engine.set_gain(iid, gain);
+                            self.request_state();
+                        }
                     }
                 }
-                MidiPacket::NoteOn { note: 127, .. } => self.panic(),
-                MidiPacket::NoteOn { note: 126, .. } => self.next_scene(),
-                MidiPacket::NoteOn { note: 125, .. } => self.previous_scene(),
-                MidiPacket::NoteOn { note, .. } if note < 64 => {
-                    if let Some(track) = self.pads_for_active_scene().get(note as usize).cloned() {
-                        self.toggle_pad(&track.id);
+                MidiPacket::NoteOn {
+                    channel,
+                    note,
+                    velocity,
+                } => {
+                    self.last_midi_seen = Some(format!("Ch {} Note {} (vel {})", channel + 1, note, velocity));
+                    if let Some(target) = self.midi_learn_target.take() {
+                        self.save_midi_binding(channel, MidiSourceKind::Note, note, target);
+                        continue;
+                    }
+                    if let Some(target) = self.lookup_midi_binding(channel, MidiSourceKind::Note, note) {
+                        self.execute_midi_target(&target, velocity);
+                        continue;
+                    }
+                    match note {
+                        127 => self.panic(),
+                        126 => self.next_scene(),
+                        125 => self.previous_scene(),
+                        n if n < 64 => {
+                            if let Some(track) = self.pads_for_active_scene().get(n as usize).cloned() {
+                                self.toggle_pad(&track.id);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn lookup_midi_binding(
+        &self,
+        channel: u8,
+        kind: MidiSourceKind,
+        code: u8,
+    ) -> Option<MidiTarget> {
+        self.prefs
+            .midi_bindings
+            .iter()
+            .find(|b| b.channel == channel && b.source_kind == kind && b.code == code)
+            .map(|b| b.target.clone())
+    }
+
+    fn save_midi_binding(
+        &mut self,
+        channel: u8,
+        source_kind: MidiSourceKind,
+        code: u8,
+        target: MidiTarget,
+    ) {
+        self.prefs.midi_bindings.retain(|b| {
+            !(b.channel == channel && b.source_kind == source_kind && b.code == code)
+                && b.target != target
+        });
+        let desc = self.midi_target_label(&target);
+        self.prefs.midi_bindings.push(MidiBinding {
+            channel,
+            source_kind,
+            code,
+            target,
+        });
+        if self.persist_prefs {
+            self.prefs.save();
+        }
+        let src_lbl = match source_kind {
+            MidiSourceKind::Cc => format!("Ch {} CC {}", channel + 1, code),
+            MidiSourceKind::Note => format!("Ch {} Note {}", channel + 1, code),
+        };
+        self.show_toast(format!("Bound {src_lbl} -> {desc}"), false);
+    }
+
+    fn midi_target_label(&self, target: &MidiTarget) -> String {
+        match target {
+            MidiTarget::MasterGain => "Master Volume (fader/CC)".to_string(),
+            MidiTarget::NextScene => "Next Scene".to_string(),
+            MidiTarget::PrevScene => "Previous Scene".to_string(),
+            MidiTarget::CrossfadeNext => "Crossfade Next Scene".to_string(),
+            MidiTarget::Panic => "Panic (Fade All)".to_string(),
+            MidiTarget::StopAll => "Stop All".to_string(),
+            MidiTarget::Scene { id } => {
+                let name = self
+                    .scenes
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Select Scene: {name}")
+            }
+            MidiTarget::TrackToggle { id } => {
+                let name = self
+                    .track_index
+                    .get(id)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Play / Stop Sound: {name}")
+            }
+            MidiTarget::TrackFadeOut { id } => {
+                let name = self
+                    .track_index
+                    .get(id)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Fade Out Sound: {name}")
+            }
+        }
+    }
+
+    fn execute_midi_target(&mut self, target: &MidiTarget, value: u8) {
+        match target {
+            MidiTarget::MasterGain => self.set_master((value as f32 / 127.0).clamp(0.0, 1.0)),
+            MidiTarget::NextScene => self.next_scene(),
+            MidiTarget::PrevScene => self.previous_scene(),
+            MidiTarget::CrossfadeNext => self.crossfade_next(None),
+            MidiTarget::Panic => self.panic(),
+            MidiTarget::StopAll => self.stop_all_sounds(),
+            MidiTarget::Scene { id } => self.select_scene(Some(id.clone())),
+            MidiTarget::TrackToggle { id } => self.toggle_pad(id),
+            MidiTarget::TrackFadeOut { id } => {
+                self.engine.stop_track(id, Some(2.0));
+                self.request_state();
+            }
+        }
+    }
+
+    fn midi_learn_modal(&mut self, ctx: &egui::Context) {
+        if !self.midi_modal_open {
+            return;
+        }
+        let mut close = false;
+        let mut delete_idx: Option<usize> = None;
+        let mut clear_all = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 560.0);
+        let summary = self.midi_summary.clone();
+        let last_seen = self.last_midi_seen.clone();
+
+        let modal = egui::Modal::new(egui::Id::unique("midi_learn_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new("Interactive MIDI Learn & Bindings")
+                        .size(15.5)
+                        .strong()
+                        .color(TEXT),
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Phone MIDI Guide")).clicked() {
+                        self.midi_guide_open = true;
+                    }
+                    if ui.add(small_button("Scan Ports")).clicked() {
+                        if let Some(midi) = &self.midi {
+                            midi.scan();
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            Frame::new()
+                .fill(PANEL2)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let dev = summary.active_device.as_deref().unwrap_or("No MIDI device detected");
+                    ui.label(
+                        RichText::new(format!("Device: {dev}  |  Rx {}  Tx {}", summary.rx_count, summary.tx_count))
+                            .size(11.0)
+                            .color(if summary.active_device.is_some() { GREEN } else { DIM }),
+                    );
+                    if let Some(seen) = &last_seen {
+                        ui.label(RichText::new(format!("Last incoming: {seen}")).size(10.5).color(AMBER));
+                    }
+                    if let Some(learn) = &self.midi_learn_target {
+                        ui.label(
+                            RichText::new(format!(
+                                "Listening: turn a knob or tap a pad for \"{}\"...",
+                                self.midi_target_label(learn)
+                            ))
+                            .size(11.0)
+                            .strong()
+                            .color(AMBER),
+                        );
+                    }
+                });
+            ui.add_space(8.0);
+
+            ScrollArea::vertical()
+                .id_salt("midi_learn_scroll")
+                .max_height((modal_h - 140.0).max(160.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("GLOBAL CONTROLS").size(10.5).strong().color(DIM));
+                    ui.add_space(4.0);
+                    let globals = [
+                        MidiTarget::MasterGain,
+                        MidiTarget::NextScene,
+                        MidiTarget::PrevScene,
+                        MidiTarget::CrossfadeNext,
+                        MidiTarget::Panic,
+                        MidiTarget::StopAll,
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        for t in globals {
+                            let learning = self.midi_learn_target.as_ref() == Some(&t);
+                            let lbl = if learning {
+                                format!("Waiting: {}...", self.midi_target_label(&t))
+                            } else {
+                                format!("Learn {}", self.midi_target_label(&t))
+                            };
+                            if ui.add(small_button(&lbl)).clicked() {
+                                self.midi_learn_target = if learning { None } else { Some(t) };
+                            }
+                        }
+                    });
+
+                    if !self.scenes.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("SCENES").size(10.5).strong().color(DIM));
+                        ui.horizontal_wrapped(|ui| {
+                            for sc in &self.scenes {
+                                let tgt = MidiTarget::Scene { id: sc.id.clone() };
+                                let learning = self.midi_learn_target.as_ref() == Some(&tgt);
+                                let lbl = if learning {
+                                    format!("Waiting: {}", sc.name)
+                                } else {
+                                    format!("Learn: {}", shorten(&sc.name, 16))
+                                };
+                                if ui.add(small_button(&lbl)).clicked() {
+                                    self.midi_learn_target = if learning { None } else { Some(tgt) };
+                                }
+                            }
+                        });
+                    }
+
+                    if !self.library.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("SOUNDS (PLAY / STOP)").size(10.5).strong().color(DIM));
+                        ui.horizontal_wrapped(|ui| {
+                            for tr in self.library.iter().take(36) {
+                                let tgt = MidiTarget::TrackToggle { id: tr.id.clone() };
+                                let learning = self.midi_learn_target.as_ref() == Some(&tgt);
+                                let lbl = if learning {
+                                    format!("Waiting: {}", tr.name)
+                                } else {
+                                    shorten(&tr.name, 16)
+                                };
+                                if ui.add(small_button(&lbl)).clicked() {
+                                    self.midi_learn_target = if learning { None } else { Some(tgt) };
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("ACTIVE BINDINGS ({})", self.prefs.midi_bindings.len()))
+                                .size(10.5)
+                                .strong()
+                                .color(DIM),
+                        );
+                        if !self.prefs.midi_bindings.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_button("Clear all")).clicked() {
+                                    clear_all = true;
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if self.prefs.midi_bindings.is_empty() {
+                        ui.label(
+                            RichText::new("Default MIDI layout active (CC 7 Master, CC 16-23 Faders, Notes 0-63 Pads, 126 Next, 127 Panic).")
+                                .size(10.5)
+                                .color(DIM2),
+                        );
+                    } else {
+                        for (i, b) in self.prefs.midi_bindings.iter().enumerate() {
+                            let src = match b.source_kind {
+                                MidiSourceKind::Cc => format!("Ch {} CC {}", b.channel + 1, b.code),
+                                MidiSourceKind::Note => format!("Ch {} Note {}", b.channel + 1, b.code),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(src).monospace().size(11.0).color(AMBER));
+                                ui.label(RichText::new("->").size(11.0).color(DIM2));
+                                ui.label(
+                                    RichText::new(self.midi_target_label(&b.target))
+                                        .size(11.0)
+                                        .color(TEXT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(small_button("Remove")).clicked() {
+                                        delete_idx = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Done")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if clear_all {
+            self.prefs.midi_bindings.clear();
+            if self.persist_prefs {
+                self.prefs.save();
+            }
+        } else if let Some(idx) = delete_idx {
+            if idx < self.prefs.midi_bindings.len() {
+                self.prefs.midi_bindings.remove(idx);
+                if self.persist_prefs {
+                    self.prefs.save();
+                }
+            }
+        }
+        if close || modal.should_close() {
+            self.midi_modal_open = false;
+            self.midi_learn_target = None;
+        }
+    }
+
+    fn midi_guide_modal(&mut self, ctx: &egui::Context) {
+        if !self.midi_guide_open {
+            return;
+        }
+        let mut close = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 520.0);
+        let modal = egui::Modal::new(egui::Id::unique("midi_guide_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.add(Label::new(
+                RichText::new("How to Use MIDI-Only Control on Phone (No Wi-Fi)")
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT),
+            ));
+            ui.add_space(8.0);
+            ScrollArea::vertical()
+                .id_salt("midi_guide_scroll")
+                .max_height((modal_h - 86.0).max(150.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let steps = [
+                        (
+                            "1. Plug in USB Cable",
+                            "Connect your phone to the laptop with a data-capable USB-C / USB cable (disable Wi-Fi on the phone if the venue network is unstable).",
+                        ),
+                        (
+                            "2. Switch Android USB Mode to MIDI",
+                            "Swipe down the Android notification shade -> tap 'Charging this device via USB' -> select 'MIDI'. Windows automatically creates a class-compliant USB MIDI device.",
+                        ),
+                        (
+                            "3. Confirm Detection in Soundy Desktop",
+                            "Open Audio -> MIDI Learn & Mappings... (or Phone -> Connect over USB) and click Scan Ports. You will see Android USB MIDI listed as active.",
+                        ),
+                        (
+                            "4. Trigger Pads or Map Any Control",
+                            "Send MIDI CC or Notes from any Android MIDI controller / fader app. Soundy accepts CC 7 (Master), CC 16-23 (Live Faders), Notes 0-63 (Active Pads), Note 126 (Next Scene), Note 127 (Panic), or bind custom notes in MIDI Learn.",
+                        ),
+                        (
+                            "Tip: Want Full Screen Mirroring Without Wi-Fi?",
+                            "If your phone supports USB Tethering (Settings -> Hotspot -> USB tethering), turning it on gives Soundy Mixer full live VU meters, waveforms, and scene sync with zero Developer Options needed.",
+                        ),
+                    ];
+                    for (heading, body) in steps {
+                        Frame::new()
+                            .fill(PANEL2)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(heading).size(12.0).strong().color(AMBER));
+                                ui.add_space(2.0);
+                                ui.add(Label::new(RichText::new(body).size(11.0).color(TEXT)).wrap());
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Got it")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if close || modal.should_close() {
+            self.midi_guide_open = false;
+        }
+    }
+
+    fn restore_session_modal(&mut self, ctx: &egui::Context) {
+        let Some(snap) = self.restore_session.clone() else {
+            return;
+        };
+        let mut restore = false;
+        let mut dismiss = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 440.0);
+        let modal = egui::Modal::new(egui::Id::unique("restore_session_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.label(
+                RichText::new("Restore Previous Live Session?")
+                    .size(15.5)
+                    .strong()
+                    .color(AMBER),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!(
+                        "Soundy closed unexpectedly while {} track(s) and master {}% were active. Restore scene selection or resume stopped cues safely?",
+                        snap.playing.len(),
+                        (snap.master * 100.0).round() as i32
+                    ))
+                    .size(11.5)
+                    .color(TEXT),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Restore Session")).clicked() {
+                        restore = true;
+                    }
+                    if ui.add(small_button("Dismiss")).clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+        if restore {
+            self.set_master(snap.master);
+            if let Some(sid) = snap.scene_id {
+                self.select_scene(Some(sid));
+            }
+            for voice in snap.playing {
+                if self.track_index.contains_key(&voice.track_id) {
+                    self.play_track(&voice.track_id, Some(voice.looping));
+                }
+            }
+            self.restore_session = None;
+            SessionSnapshot::mark_clean();
+            self.show_toast("Restored previous session", false);
+        } else if dismiss || modal.should_close() {
+            self.restore_session = None;
+            SessionSnapshot::mark_clean();
         }
     }
 
@@ -5615,6 +7637,20 @@ impl eframe::App for SoundyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        if self.applied_theme != Some(self.prefs.theme_preset) {
+            self.applied_theme = Some(self.prefs.theme_preset);
+            apply_theme_preset(&ctx, self.prefs.theme_preset);
+        }
+        if self.persist_prefs && !self.pdf_restored {
+            self.pdf_restored = true;
+            if let Some(path_str) = self.prefs.script_pdf_path.clone() {
+                let p = PathBuf::from(path_str);
+                if p.is_file() {
+                    self.pdf.open_file(p, &ctx);
+                }
+            }
+        }
+        self.pdf.poll(&ctx);
         self.drain_events();
         self.handle_dropped_files(&ctx);
         self.handle_keyboard(&ctx);
@@ -5669,9 +7705,79 @@ impl eframe::App for SoundyApp {
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
             .show(ui, |ui| self.playing_panel(ui));
 
+        if self.script_open {
+            egui::Panel::right("script_pdf_panel")
+                .resizable(true)
+                .default_size(430.0)
+                .min_size(300.0)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+                .show(ui, |ui| self.script_pdf_panel(ui, &ctx));
+        }
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
-            .show(ui, |ui| self.pads_panel(ui));
+            .show(ui, |ui| {
+                if self.detached_pads_open {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.label(
+                            RichText::new("Pads & Sound Grid is open in detached 2nd window.")
+                                .size(13.0)
+                                .color(DIM),
+                        );
+                        ui.add_space(10.0);
+                        if ui.add(primary_button("Dock Pads Back Here")).clicked() {
+                            self.detached_pads_open = false;
+                        }
+                    });
+                } else {
+                    self.pads_panel(ui);
+                }
+            });
+
+        if self.detached_pads_open {
+            let mut keep_open = true;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("soundy_detached_pads"),
+                egui::ViewportBuilder::default()
+                    .with_title("Soundy — Detached Pads Grid")
+                    .with_inner_size([680.0, 560.0])
+                    .with_min_inner_size([360.0, 320.0]),
+                |ui, _class| {
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        keep_open = false;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
+                        .show(ui, |ui| self.pads_panel(ui));
+                },
+            );
+            if !keep_open {
+                self.detached_pads_open = false;
+            }
+        }
+
+        if self.persist_prefs && self.last_session_snap.elapsed() >= Duration::from_secs(4) {
+            self.last_session_snap = Instant::now();
+            let snap = SessionSnapshot {
+                dirty: true,
+                master: self.master,
+                scene_id: self.scene_id.clone(),
+                playing: self
+                    .engine
+                    .list()
+                    .iter()
+                    .map(|i| SavedVoice {
+                        track_id: i.track_id.clone(),
+                        gain: i.gain,
+                        looping: i.looping,
+                        muted: i.muted,
+                    })
+                    .collect(),
+            };
+            snap.save();
+        }
 
         self.scene_editor_modal(&ctx);
         self.rename_scene_modal(&ctx);
@@ -5684,6 +7790,12 @@ impl eframe::App for SoundyApp {
         self.access_control_modal(&ctx);
         self.usb_modal(&ctx);
         self.update_modal(&ctx);
+        self.diagnostics_modal(&ctx);
+        self.cue_editor_modal(&ctx);
+        self.shortcuts_modal(&ctx);
+        self.midi_learn_modal(&ctx);
+        self.midi_guide_modal(&ctx);
+        self.restore_session_modal(&ctx);
         self.draw_toast(&ctx);
         self.draw_drop_overlay(&ctx);
         self.flush_state();
@@ -5694,6 +7806,7 @@ impl eframe::App for SoundyApp {
         if self.persist_prefs {
             self.prefs.master = self.master;
             self.prefs.save();
+            SessionSnapshot::mark_clean();
         }
     }
 }
@@ -5702,6 +7815,7 @@ impl eframe::App for SoundyApp {
 
 enum SceneContextAction {
     Select(Option<String>),
+    Crossfade(Scene),
     Rename(Scene),
     Edit(Scene),
     Move(String, i32, Option<bool>),
@@ -5716,6 +7830,7 @@ enum PadContextAction {
     Play(String),
     PlayLoop(String),
     FadeIn(String, Option<bool>, f32),
+    CrossfadeInto(String, f32),
     FadeOut(String, f32),
     PreviewCue(String),
     Stop(String),
@@ -5924,8 +8039,12 @@ fn pad_cell(
     };
     let border = if dnd_hover {
         AMBER
+    } else if pad.armed_stop {
+        RED
     } else if pad.playing {
         AMBER
+    } else if let Some([r, g, b]) = pad.defaults.color {
+        Color32::from_rgb(r, g, b)
     } else if matches!(pad.status, PadStatus::Error) {
         RED_BORDER
     } else if hovered {
@@ -5935,6 +8054,10 @@ fn pad_cell(
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), fill);
+    if let Some([r, g, b]) = pad.defaults.color {
+        let bar = egui::Rect::from_min_size(rect.min + Vec2::new(2.0, 6.0), Vec2::new(4.0, rect.height() - 12.0));
+        painter.rect_filled(bar, CornerRadius::same(2), Color32::from_rgb(r, g, b));
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::same(theme::RADIUS_ROW),
@@ -5992,27 +8115,35 @@ fn pad_cell(
         );
     }
 
-    let (foot_text, foot_color) = match pad.status {
-        PadStatus::Ready => {
-            let mut label = fmt_duration(pad.duration);
-            if pad.defaults.looping {
-                label.push_str("  LOOP");
+    let (foot_text, foot_color) = if pad.armed_stop {
+        ("TAP AGAIN TO STOP".to_string(), RED_SOFT)
+    } else {
+        match pad.status {
+            PadStatus::Ready => {
+                let mut label = fmt_duration(pad.duration);
+                if pad.defaults.looping {
+                    label.push_str("  LOOP");
+                }
+                if pad.defaults.delay_secs > 0.05 {
+                    label.push_str(&format!("  +{:.1}s", pad.defaults.delay_secs));
+                }
+                match pad.defaults.duck_role {
+                    DuckRole::MusicBed => label.push_str("  BED"),
+                    DuckRole::DuckOthers => label.push_str("  DUCK"),
+                    DuckRole::Normal => {}
+                }
+                if (pad.defaults.gain - 1.0).abs() > 0.02 {
+                    label.push_str(&format!("  {}%", (pad.defaults.gain * 100.0).round() as i32));
+                }
+                let cat_tag = pad.defaults.category.short_tag();
+                if !cat_tag.is_empty() {
+                    label.push_str(&format!("  [{cat_tag}]"));
+                }
+                (label, DIM)
             }
-            if pad.defaults.delay_secs > 0.05 {
-                label.push_str(&format!("  +{:.1}s", pad.defaults.delay_secs));
-            }
-            match pad.defaults.duck_role {
-                DuckRole::MusicBed => label.push_str("  BED"),
-                DuckRole::DuckOthers => label.push_str("  DUCK"),
-                DuckRole::Normal => {}
-            }
-            if (pad.defaults.gain - 1.0).abs() > 0.02 {
-                label.push_str(&format!("  {}%", (pad.defaults.gain * 100.0).round() as i32));
-            }
-            (label, DIM)
+            PadStatus::Loading => ("loading".to_string(), DIM2),
+            PadStatus::Error => ("error".to_string(), Color32::from_rgb(0xff, 0x8a, 0x96)),
         }
-        PadStatus::Loading => ("loading".to_string(), DIM2),
-        PadStatus::Error => ("error".to_string(), Color32::from_rgb(0xff, 0x8a, 0x96)),
     };
     let foot_clip = egui::Rect::from_min_max(
         rect.left_top(),
@@ -6093,6 +8224,13 @@ fn format_key_combo(key: egui::Key, mods: egui::Modifiers) -> Option<String> {
         Key::X => "X",
         Key::Y => "Y",
         Key::Z => "Z",
+        Key::Space => "Space",
+        Key::Backspace => "Backspace",
+        Key::Escape => "Escape",
+        Key::Enter => "Enter",
+        Key::Tab => "Tab",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
         _ => return None,
     };
     let mut parts = Vec::new();
@@ -6419,6 +8557,27 @@ fn draw_qr(ui: &mut Ui, data: &str, size: f32) {
             ));
         }
     }
+}
+
+fn apply_theme_preset(ctx: &egui::Context, preset: ThemePreset) {
+    let [r, g, b] = preset.accent();
+    let accent = Color32::from_rgb(r, g, b);
+    ctx.all_styles_mut(|style| {
+        let v = &mut style.visuals;
+        if preset == ThemePreset::HighContrastStage {
+            v.panel_fill = Color32::from_rgb(0x05, 0x05, 0x07);
+            v.window_fill = Color32::from_rgb(0x0b, 0x0c, 0x10);
+            v.extreme_bg_color = Color32::BLACK;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.5, accent);
+        } else {
+            v.panel_fill = BG;
+            v.window_fill = PANEL;
+            v.extreme_bg_color = INPUT_BG;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE2);
+        }
+        v.hyperlink_color = accent;
+        v.selection.stroke = Stroke::new(1.0, accent);
+    });
 }
 
 fn configure_style(ctx: &egui::Context) {

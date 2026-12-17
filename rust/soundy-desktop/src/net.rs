@@ -17,8 +17,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use soundy_core::{
     parse_command, parse_github_release, AddressInfo, DesktopState, ImportResponse, InfoResponse,
-    LibraryResponse, MixerCommand, MixerPermission, PairingResponse, Scene, Track, TrackConfig,
-    TrackEditRequest, TrackEditResponse, UpdateCheck, GITHUB_LATEST_API,
+    LibraryResponse, MixerCommand, MixerPermission, PairingResponse, Scene, ScriptCue, Track,
+    TrackConfig, TrackEditRequest, TrackEditResponse, UpdateCheck, GITHUB_LATEST_API,
 };
 use soundyd::{start_server, ServerConfig, ServerHandle};
 use tokio::sync::{mpsc, Semaphore};
@@ -49,6 +49,7 @@ pub enum NetCommand {
     State(DesktopState),
     Import { name: String, source: ImportSource },
     PutScenes(Vec<Scene>),
+    PutCues(Vec<ScriptCue>),
     FetchTrackConfig,
     PutTrackOrder(Vec<String>),
     EditTrack { id: String, req: TrackEditRequest },
@@ -75,6 +76,7 @@ pub enum NetEvent {
     Disconnected,
     Tracks(Vec<Track>),
     Scenes(Vec<Scene>),
+    Cues(Vec<ScriptCue>),
     TrackConfig(TrackConfig),
     TrackEdited(Result<TrackEditResponse, String>),
     TrackDeleted(Result<String, String>),
@@ -128,6 +130,10 @@ impl NetHandle {
 
     pub fn put_scenes(&self, scenes: Vec<Scene>) {
         self.send(NetCommand::PutScenes(scenes));
+    }
+
+    pub fn put_cues(&self, cues: Vec<ScriptCue>) {
+        self.send(NetCommand::PutCues(cues));
     }
 
     pub fn fetch_track_config(&self) {
@@ -398,6 +404,7 @@ async fn run_net(
                         let _ = session.ev.send(NetEvent::Connected);
                         session.spawn_info();
                         session.spawn_track_config();
+                        session.spawn_cues();
                         session.spawn_addresses();
                     }
                     Some(WsMsg::Disconnected) => {
@@ -441,6 +448,7 @@ impl Session {
             }
             NetCommand::Import { name, source } => self.spawn_import(name, source),
             NetCommand::PutScenes(scenes) => self.spawn_put_scenes(scenes),
+            NetCommand::PutCues(cues) => self.spawn_put_cues(cues),
             NetCommand::FetchTrackConfig => self.spawn_track_config(),
             NetCommand::PutTrackOrder(order) => self.spawn_put_track_order(order),
             NetCommand::EditTrack { id, req } => self.spawn_edit_track(id, req),
@@ -488,6 +496,50 @@ impl Session {
         self.tasks.spawn(async move {
             if let Ok(config) = get_json::<TrackConfig>(&client, &url).await {
                 let _ = ev.send(NetEvent::TrackConfig(config));
+            }
+        });
+    }
+
+    fn spawn_cues(&mut self) {
+        let client = self.client.clone();
+        let url = format!("{}/api/cues", self.base);
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            if let Ok(v) = get_json::<Value>(&client, &url).await {
+                if let Some(cues) = v
+                    .get("cues")
+                    .and_then(|c| serde_json::from_value::<Vec<ScriptCue>>(c.clone()).ok())
+                {
+                    let _ = ev.send(NetEvent::Cues(cues));
+                }
+            }
+        });
+    }
+
+    fn spawn_put_cues(&mut self, cues: Vec<ScriptCue>) {
+        let client = self.client.clone();
+        let base = self.base.clone();
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let url = format!("{base}/api/cues");
+            if let Ok(resp) = client.put(&url).json(&json!({ "cues": cues })).send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(saved) = v
+                            .get("cues")
+                            .and_then(|c| serde_json::from_value::<Vec<ScriptCue>>(c.clone()).ok())
+                        {
+                            let _ = ev.send(NetEvent::Cues(saved));
+                        }
+                    }
+                } else {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let _ = ev.send(NetEvent::Toast(format!(
+                        "Could not save script cues: {}",
+                        parse_error(&text, status)
+                    )));
+                }
             }
         });
     }
@@ -771,6 +823,7 @@ impl Session {
         let client = self.client.clone();
         let url = format!("{}/api/library", self.base);
         let cfg_url = format!("{}/api/tracks/config", self.base);
+        let cues_url = format!("{}/api/cues", self.base);
         let ev = self.ev.clone();
         self.tasks.spawn(async move {
             if let Ok(library) = get_json::<LibraryResponse>(&client, &url).await {
@@ -779,6 +832,14 @@ impl Session {
             }
             if let Ok(cfg) = get_json::<TrackConfig>(&client, &cfg_url).await {
                 let _ = ev.send(NetEvent::TrackConfig(cfg));
+            }
+            if let Ok(v) = get_json::<Value>(&client, &cues_url).await {
+                if let Some(cues) = v
+                    .get("cues")
+                    .and_then(|c| serde_json::from_value::<Vec<ScriptCue>>(c.clone()).ok())
+                {
+                    let _ = ev.send(NetEvent::Cues(cues));
+                }
             }
         });
     }
@@ -917,6 +978,14 @@ impl Session {
                 };
                 if let Ok(scenes) = serde_json::from_value::<Vec<Scene>>(payload.clone()) {
                     let _ = self.ev.send(NetEvent::Scenes(scenes));
+                }
+            }
+            "cues" => {
+                let Some(payload) = message.get("payload") else {
+                    return;
+                };
+                if let Ok(cues) = serde_json::from_value::<Vec<ScriptCue>>(payload.clone()) {
+                    let _ = self.ev.send(NetEvent::Cues(cues));
                 }
             }
             "clients" => {

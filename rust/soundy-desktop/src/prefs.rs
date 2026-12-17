@@ -21,14 +21,173 @@ fn default_panic_fade() -> f32 {
     0.6
 }
 
+fn default_crossfade() -> f32 {
+    1.5
+}
+
 fn default_true() -> bool {
     true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShortcutMap {
+    pub next_scene: String,
+    pub prev_scene: String,
+    pub crossfade_next: String,
+    pub panic: String,
+    pub import_zip: String,
+    pub new_scene: String,
+    pub refresh_library: String,
+    pub toggle_live_lock: String,
+    pub cue_go: String,
+}
+
+impl Default for ShortcutMap {
+    fn default() -> Self {
+        Self {
+            next_scene: "Space".to_string(),
+            prev_scene: "Backspace".to_string(),
+            crossfade_next: "Ctrl+Space".to_string(),
+            panic: "Escape".to_string(),
+            import_zip: "Ctrl+O".to_string(),
+            new_scene: "Ctrl+N".to_string(),
+            refresh_library: "F5".to_string(),
+            toggle_live_lock: "Ctrl+L".to_string(),
+            cue_go: "Enter".to_string(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MidiSourceKind {
+    Cc,
+    Note,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MidiTarget {
+    MasterGain,
+    NextScene,
+    PrevScene,
+    CrossfadeNext,
+    Panic,
+    StopAll,
+    Scene { id: String },
+    TrackToggle { id: String },
+    TrackFadeOut { id: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiBinding {
+    pub channel: u8,
+    pub source_kind: MidiSourceKind,
+    pub code: u8,
+    pub target: MidiTarget,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreset {
+    #[default]
+    AmberStage,
+    CyanStudio,
+    EmeraldCue,
+    HighContrastStage,
+}
+
+impl ThemePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::AmberStage => "Amber Stage (Classic)",
+            ThemePreset::CyanStudio => "Cyan Studio",
+            ThemePreset::EmeraldCue => "Emerald Cue",
+            ThemePreset::HighContrastStage => "High-Contrast Stage",
+        }
+    }
+
+    pub fn accent(self) -> [u8; 3] {
+        match self {
+            ThemePreset::AmberStage => soundy_core::theme::AMBER,
+            ThemePreset::CyanStudio => [0x38, 0xbd, 0xf8],
+            ThemePreset::EmeraldCue => [0x34, 0xd3, 0x99],
+            ThemePreset::HighContrastStage => [0xff, 0xd6, 0x0a],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
 pub struct ShowProfile {
     pub name: String,
     pub path: String,
+    pub main_device: Option<String>,
+    pub cue_device: Option<String>,
+    pub theme_preset: ThemePreset,
+}
+
+impl Default for ShowProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            path: String::new(),
+            main_device: None,
+            cue_device: None,
+            theme_preset: ThemePreset::AmberStage,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SavedVoice {
+    pub track_id: String,
+    pub gain: f32,
+    pub looping: bool,
+    pub muted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SessionSnapshot {
+    pub dirty: bool,
+    pub master: f32,
+    pub scene_id: Option<String>,
+    pub playing: Vec<SavedVoice>,
+}
+
+impl SessionSnapshot {
+    pub fn load_unclean() -> Option<Self> {
+        let path = session_path()?;
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let snap: Self = serde_json::from_str(&raw).ok()?;
+        if snap.dirty && (!snap.playing.is_empty() || snap.scene_id.is_some()) {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(path) = session_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    pub fn mark_clean() {
+        let snap = SessionSnapshot {
+            dirty: false,
+            ..Default::default()
+        };
+        snap.save();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -44,6 +203,20 @@ pub struct Prefs {
     pub stop_all_fade: f32,
     #[serde(default = "default_panic_fade")]
     pub panic_fade: f32,
+    #[serde(default = "default_crossfade")]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub live_lock: bool,
+    #[serde(default)]
+    pub double_tap_stop: bool,
+    #[serde(default)]
+    pub script_pdf_path: Option<String>,
+    #[serde(default)]
+    pub shortcuts: ShortcutMap,
+    #[serde(default)]
+    pub midi_bindings: Vec<MidiBinding>,
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
     #[serde(default)]
     pub shows: Vec<ShowProfile>,
     #[serde(default = "default_true")]
@@ -63,6 +236,13 @@ impl Default for Prefs {
             cue_device: None,
             stop_all_fade: default_stop_fade(),
             panic_fade: default_panic_fade(),
+            crossfade_secs: default_crossfade(),
+            live_lock: false,
+            double_tap_stop: false,
+            script_pdf_path: None,
+            shortcuts: ShortcutMap::default(),
+            midi_bindings: Vec::new(),
+            theme_preset: ThemePreset::AmberStage,
             shows: Vec::new(),
             minimize_to_tray: true,
             pairing_pin: String::new(),
@@ -92,6 +272,10 @@ impl Prefs {
             prefs.panic_fade = default_panic_fade();
         }
         prefs.panic_fade = prefs.panic_fade.clamp(0.0, 10.0);
+        if !prefs.crossfade_secs.is_finite() {
+            prefs.crossfade_secs = default_crossfade();
+        }
+        prefs.crossfade_secs = prefs.crossfade_secs.clamp(0.1, 10.0);
         prefs
     }
 
@@ -125,16 +309,50 @@ impl Prefs {
     pub fn register_show(&mut self, name: impl Into<String>, path: impl Into<String>) {
         let path_str = path.into();
         let name_str = name.into();
+        let existing = self
+            .shows
+            .iter()
+            .find(|s| s.path.eq_ignore_ascii_case(&path_str))
+            .cloned();
         self.shows.retain(|s| !s.path.eq_ignore_ascii_case(&path_str));
         self.shows.insert(
             0,
             ShowProfile {
                 name: name_str,
                 path: path_str,
+                main_device: existing.as_ref().and_then(|e| e.main_device.clone()),
+                cue_device: existing.as_ref().and_then(|e| e.cue_device.clone()),
+                theme_preset: existing
+                    .as_ref()
+                    .map(|e| e.theme_preset)
+                    .unwrap_or(self.theme_preset),
             },
         );
         self.shows.truncate(12);
     }
+
+    pub fn save_current_venue_profile(&mut self, name: impl Into<String>, path: impl Into<String>) {
+        let path_str = path.into();
+        let name_str = name.into();
+        self.shows.retain(|s| !s.path.eq_ignore_ascii_case(&path_str));
+        self.shows.insert(
+            0,
+            ShowProfile {
+                name: name_str,
+                path: path_str,
+                main_device: self.main_device.clone(),
+                cue_device: self.cue_device.clone(),
+                theme_preset: self.theme_preset,
+            },
+        );
+        self.shows.truncate(12);
+    }
+}
+
+fn session_path() -> Option<PathBuf> {
+    let mut p = prefs_path()?;
+    p.set_file_name("session.json");
+    Some(p)
 }
 
 fn prefs_path() -> Option<PathBuf> {

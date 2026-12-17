@@ -52,6 +52,13 @@ enum PhoneTab {
     Pads,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VolumeKeyMode {
+    SystemAudio,
+    MasterGain,
+    SceneCue,
+}
+
 pub struct MixerApp {
     net: NetHandle,
     events: std::sync::mpsc::Receiver<NetEvent>,
@@ -81,6 +88,10 @@ pub struct MixerApp {
     update_downloading: bool,
     update_progress: (u64, u64),
     update_dismissed: bool,
+    keep_awake: bool,
+    haptics_enabled: bool,
+    volume_mode: VolumeKeyMode,
+    midi_guide_open: bool,
 }
 
 impl MixerApp {
@@ -118,6 +129,10 @@ impl MixerApp {
             update_downloading: false,
             update_progress: (0, 0),
             update_dismissed: false,
+            keep_awake: true,
+            haptics_enabled: true,
+            volume_mode: VolumeKeyMode::MasterGain,
+            midi_guide_open: false,
         }
     }
 
@@ -130,6 +145,9 @@ impl MixerApp {
                         self.toast = None;
                         self.conn_expanded = false;
                         self.pin_required = false;
+                        crate::device::set_keep_awake(self.keep_awake);
+                    } else if matches!(status, ConnStatus::Disconnected) {
+                        crate::device::set_keep_awake(false);
                     }
                     self.status = status;
                 }
@@ -258,6 +276,14 @@ impl MixerApp {
     }
 
     fn send(&self, cmd: MixerCommand) {
+        let should_buzz = self.haptics_enabled
+            && !matches!(
+                cmd,
+                MixerCommand::Gain { .. } | MixerCommand::Master { .. } | MixerCommand::Seek { .. }
+            );
+        if should_buzz {
+            crate::device::trigger_haptic(16);
+        }
         self.net.send(cmd);
     }
 
@@ -490,6 +516,41 @@ impl MixerApp {
                         }
                     });
                 }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.keep_awake, "Keep Awake")
+                        .clicked()
+                    {
+                        self.keep_awake = !self.keep_awake;
+                        crate::device::set_keep_awake(self.keep_awake && is_connected);
+                    }
+                    if ui
+                        .selectable_label(self.haptics_enabled, "Haptics")
+                        .clicked()
+                    {
+                        self.haptics_enabled = !self.haptics_enabled;
+                        if self.haptics_enabled {
+                            crate::device::trigger_haptic(16);
+                        }
+                    }
+                    let vol_lbl = match self.volume_mode {
+                        VolumeKeyMode::SystemAudio => "Vol Keys: System",
+                        VolumeKeyMode::MasterGain => "Vol Keys: Master",
+                        VolumeKeyMode::SceneCue => "Vol Keys: Scene Cue",
+                    };
+                    if ui.add(small_button(vol_lbl)).clicked() {
+                        self.volume_mode = match self.volume_mode {
+                            VolumeKeyMode::SystemAudio => VolumeKeyMode::MasterGain,
+                            VolumeKeyMode::MasterGain => VolumeKeyMode::SceneCue,
+                            VolumeKeyMode::SceneCue => VolumeKeyMode::SystemAudio,
+                        };
+                    }
+                    if ui.add(small_button("USB MIDI Guide")).clicked() {
+                        self.midi_guide_open = true;
+                    }
+                });
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1277,6 +1338,106 @@ impl MixerApp {
             }
         }
     }
+    fn mobile_midi_guide_modal(&mut self, ctx: &egui::Context) {
+        if !self.midi_guide_open {
+            return;
+        }
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("android_midi_guide")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 36.0).clamp(240.0, 440.0));
+            ui.label(
+                RichText::new("PHONE USB MIDI GUIDE")
+                    .size(13.0)
+                    .strong()
+                    .color(AMBER),
+            );
+            ui.add_space(6.0);
+            let tips = [
+                "1. Connect phone to laptop with a USB data cable.",
+                "2. Open Android USB Preferences (tap the USB notification) and switch mode to MIDI for controller apps, OR USB Tethering for full Soundy live sync without Developer Options.",
+                "3. On Desktop, open Audio -> MIDI Learn & Mappings... and click Scan Ports.",
+                "4. Built-in default MIDI map: CC 7 = Master, CC 16-23 = Live Faders, Notes 0-63 = Active Scene Pads, Note 126 = Next Scene, Note 127 = Panic.",
+            ];
+            for t in tips {
+                ui.add(Label::new(RichText::new(t).size(11.5).color(TEXT)).wrap());
+                ui.add_space(4.0);
+            }
+            ui.add_space(6.0);
+            if ui.add(primary_button("Close")).clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.midi_guide_open = false;
+        }
+    }
+
+    fn mixer_tab_contents(&mut self, ui: &mut egui::Ui, state: &DesktopState) {
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let has_tracks = !state.tracks.is_empty();
+                let track_count = state.tracks.len();
+                let mut stop_all_clicked = false;
+                let can_mix = self.can_mix();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if has_tracks {
+                            let stop_all = Button::new(
+                                RichText::new("STOP ALL")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(RED_SOFT),
+                            )
+                            .fill(RED_BG_DEEP)
+                            .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui.add_enabled(can_mix, stop_all).clicked() {
+                                stop_all_clicked = true;
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!("{track_count} live"))
+                                .size(11.0)
+                                .strong()
+                                .color(AMBER),
+                        );
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("NOW PLAYING")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(DIM),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                if stop_all_clicked {
+                    self.send(MixerCommand::StopAll);
+                }
+            });
+        ui.add_space(10.0);
+
+        if state.tracks.is_empty() {
+            empty_box(
+                ui,
+                "Nothing playing.",
+                "Trigger sounds from Pads & Scenes or from your laptop.",
+            );
+        } else {
+            for track in &state.tracks {
+                self.track_card(ui, track);
+                ui.add_space(8.0);
+            }
+        }
+    }
 }
 
 impl eframe::App for MixerApp {
@@ -1284,9 +1445,40 @@ impl eframe::App for MixerApp {
         let ctx = ui.ctx().clone();
         self.drain();
 
+        if let Some(state) = self.state.clone() {
+            let (vol_up, vol_down) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::AudioVolumeUp),
+                    i.key_pressed(egui::Key::AudioVolumeDown),
+                )
+            });
+            match self.volume_mode {
+                VolumeKeyMode::MasterGain => {
+                    if vol_up && self.can_mix() {
+                        let next = (state.master + 0.05).clamp(0.0, 1.0);
+                        self.send(MixerCommand::Master { value: next });
+                    } else if vol_down && self.can_mix() {
+                        let next = (state.master - 0.05).clamp(0.0, 1.0);
+                        self.send(MixerCommand::Master { value: next });
+                    }
+                }
+                VolumeKeyMode::SceneCue => {
+                    if vol_up && self.can_trigger() {
+                        self.send(MixerCommand::NextScene);
+                    } else if vol_down && self.can_trigger() {
+                        self.send(MixerCommand::PrevScene);
+                    }
+                }
+                VolumeKeyMode::SystemAudio => {}
+            }
+        }
+
+        self.mobile_midi_guide_modal(&ctx);
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 18)))
             .show(ui, |ui| {
+                let landscape = ui.available_width() >= 680.0;
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1311,96 +1503,23 @@ impl eframe::App for MixerApp {
                                 ui.add_space(10.0);
                                 self.cue_transport_bar(ui, &state);
                                 ui.add_space(10.0);
-                                self.tab_bar(ui, state.tracks.len());
-                                ui.add_space(10.0);
 
-                                match self.tab {
-                                    PhoneTab::Mixer => {
-                                        Frame::new()
-                                            .fill(PANEL)
-                                            .stroke(Stroke::new(1.0, LINE))
-                                            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-                                            .inner_margin(Margin::same(12))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                let has_tracks = !state.tracks.is_empty();
-                                                let track_count = state.tracks.len();
-                                                let mut stop_all_clicked = false;
-                                                let can_mix = self.can_mix();
-                                                ui.horizontal(|ui| {
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            if has_tracks {
-                                                                let stop_all = Button::new(
-                                                                    RichText::new("STOP ALL")
-                                                                        .size(10.5)
-                                                                        .strong()
-                                                                        .color(RED_SOFT),
-                                                                )
-                                                                .fill(RED_BG_DEEP)
-                                                                .stroke(Stroke::new(
-                                                                    1.0,
-                                                                    RED_BORDER_STRONG,
-                                                                ))
-                                                                .min_size(Vec2::new(0.0, 28.0));
-                                                                if ui
-                                                                    .add_enabled(can_mix, stop_all)
-                                                                    .clicked()
-                                                                {
-                                                                    stop_all_clicked = true;
-                                                                }
-                                                            }
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{track_count} live"
-                                                                ))
-                                                                .size(11.0)
-                                                                .strong()
-                                                                .color(AMBER),
-                                                            );
-                                                            ui.with_layout(
-                                                                Layout::left_to_right(
-                                                                    Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    ui.add(
-                                                                        Label::new(
-                                                                            RichText::new(
-                                                                                "NOW PLAYING",
-                                                                            )
-                                                                            .size(11.0)
-                                                                            .strong()
-                                                                            .color(DIM),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                },
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                                if stop_all_clicked {
-                                                    self.send(MixerCommand::StopAll);
-                                                }
-                                            });
-                                        ui.add_space(10.0);
+                                if landscape {
+                                    ui.columns(2, |cols| {
+                                        cols[0].vertical(|ui| {
+                                            self.mixer_tab_contents(ui, &state);
+                                        });
+                                        cols[1].vertical(|ui| {
+                                            self.pads_tab(ui, &state);
+                                        });
+                                    });
+                                } else {
+                                    self.tab_bar(ui, state.tracks.len());
+                                    ui.add_space(10.0);
 
-                                        if state.tracks.is_empty() {
-                                            empty_box(
-                                                ui,
-                                                "Nothing playing.",
-                                                "Switch to Pads & Scenes to trigger sounds directly from your phone, or play from the laptop.",
-                                            );
-                                        } else {
-                                            for track in &state.tracks {
-                                                self.track_card(ui, track);
-                                                ui.add_space(8.0);
-                                            }
-                                        }
-                                    }
-                                    PhoneTab::Pads => {
-                                        self.pads_tab(ui, &state);
+                                    match self.tab {
+                                        PhoneTab::Mixer => self.mixer_tab_contents(ui, &state),
+                                        PhoneTab::Pads => self.pads_tab(ui, &state),
                                     }
                                 }
                             }

@@ -5,6 +5,7 @@
 //! the library scanner, the manual scene store, zip import, the UDP discovery
 //! helpers and the wire protocol types.
 
+pub mod cues;
 pub mod discovery;
 pub mod import;
 pub mod library;
@@ -16,6 +17,7 @@ pub mod track;
 pub mod track_config;
 pub mod updater;
 
+pub use cues::{clean_cues, CueStore, ScriptCue};
 pub use discovery::{
     address_for, all_lan_addresses, all_lan_addresses_classified, build_reply,
     classify_interface_kind, is_probe, lan_address, DiscoveryReply, DISCOVERY_APP,
@@ -31,7 +33,8 @@ pub use scenes::{clean_name, clean_tracks, valid_track_id, ImportedScene, SceneS
 pub use theme::format_time_secs;
 pub use track::{is_audio_path, natural_cmp, track_id};
 pub use track_config::{
-    build_target_rel, clean_hotkey, DuckRole, TrackConfig, TrackConfigStore, TrackDefaults,
+    build_target_rel, clean_hotkey, DuckRole, PadCategory, TrackConfig, TrackConfigStore,
+    TrackDefaults,
 };
 pub use updater::{
     is_newer_version, parse_github_release, parse_semver, UpdateCheck, ANDROID_ASSET_NAME,

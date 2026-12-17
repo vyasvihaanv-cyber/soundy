@@ -28,6 +28,7 @@ use soundy_core::{
     LibraryResponse, MixerPermission, PairingResponse, Scene, SceneStore, Track, TrackConfig,
     TrackConfigStore, TrackDefaults, TrackEditRequest, TrackEditResponse, MAX_IMPORT_BYTES,
 };
+use soundy_core::{CueStore, ScriptCue};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -178,6 +179,7 @@ pub(crate) struct AppState {
     pub(crate) discovery_port: Option<u16>,
     pub(crate) library: RwLock<Library>,
     pub(crate) scenes: Mutex<SceneStore>,
+    pub(crate) cues: Mutex<CueStore>,
     pub(crate) track_config: Mutex<TrackConfigStore>,
     pub(crate) importing: AtomicBool,
     pub(crate) import_tmp: PathBuf,
@@ -277,6 +279,8 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let library = Library::new(&config.library_dir)?;
     let mut scenes = SceneStore::new(&config.library_dir);
     scenes.load();
+    let mut cues = CueStore::new(&config.library_dir);
+    cues.load();
     let mut track_config = TrackConfigStore::new(&config.library_dir);
     track_config.load();
 
@@ -333,6 +337,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         discovery_port,
         library: RwLock::new(library),
         scenes: Mutex::new(scenes),
+        cues: Mutex::new(cues),
         track_config: Mutex::new(track_config),
         importing: AtomicBool::new(false),
         import_tmp,
@@ -405,6 +410,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/scenes",
             put(api_put_scenes).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/cues",
+            get(api_get_cues).put(api_put_cues).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route("/tracks/config", get(api_track_config))
         .route(
@@ -528,6 +537,34 @@ async fn api_put_scenes(State(state): State<Arc<AppState>>, Json(body): Json<Val
         Err(err) => {
             tracing::error!("could not save scenes: {err}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save scenes")
+        }
+    }
+}
+
+async fn api_get_cues(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let cues = state.cues.lock().unwrap().list().to_vec();
+    Json(json!({ "cues": cues }))
+}
+
+async fn api_put_cues(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let Some(arr) = body.get("cues") else {
+        return json_error(StatusCode::BAD_REQUEST, "Expected { cues: [...] }");
+    };
+    let Ok(parsed) = serde_json::from_value::<Vec<ScriptCue>>(arr.clone()) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid script cue list");
+    };
+    let saved = {
+        let mut cues = state.cues.lock().unwrap();
+        cues.replace(parsed)
+    };
+    match saved {
+        Ok(saved) => {
+            state.broadcast(None, &json!({ "type": "cues", "payload": saved }));
+            (StatusCode::OK, Json(json!({ "ok": true, "cues": saved }))).into_response()
+        }
+        Err(err) => {
+            tracing::error!("could not save cues: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save cues")
         }
     }
 }
@@ -659,6 +696,9 @@ async fn api_edit_track(
         || req.duck_role.is_some()
         || req.duck_depth.is_some()
         || req.hotkey.is_some()
+        || req.category.is_some()
+        || req.color.is_some()
+        || req.clear_color
     {
         let mut cfg = state.track_config.lock().unwrap();
         let mut next = cfg
@@ -690,6 +730,14 @@ async fn api_edit_track(
         }
         if let Some(ref hotkey) = req.hotkey {
             next.hotkey = soundy_core::clean_hotkey(hotkey);
+        }
+        if let Some(cat) = req.category {
+            next.category = cat;
+        }
+        if req.clear_color {
+            next.color = None;
+        } else if let Some(col) = req.color {
+            next.color = Some(col);
         }
         if let Err(err) = cfg.set_settings(&active_id, next) {
             tracing::error!("saving track settings: {err}");
@@ -1252,6 +1300,16 @@ async fn api_import(
                         if let Some(arr) = vals.as_array() {
                             let _ = scenes.replace_values(arr);
                         }
+                    }
+                }
+            }
+        }
+        if let Some(cues_json) = &meta.cues_json {
+            if let Ok(parsed_cues) = serde_json::from_str::<Vec<ScriptCue>>(cues_json) {
+                let mut cues = state.cues.lock().unwrap();
+                if cues.list().is_empty() && !parsed_cues.is_empty() {
+                    if let Ok(saved) = cues.replace(parsed_cues) {
+                        state.broadcast(None, &json!({ "type": "cues", "payload": saved }));
                     }
                 }
             }

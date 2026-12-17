@@ -111,6 +111,12 @@ pub struct TrackEditRequest {
     pub duck_role: Option<crate::DuckRole>,
     pub duck_depth: Option<f32>,
     pub hotkey: Option<String>,
+    #[serde(default)]
+    pub category: Option<crate::PadCategory>,
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub clear_color: bool,
 }
 
 /// Response body for `POST /api/tracks/{id}/edit`.
@@ -163,6 +169,16 @@ pub enum MixerCommand {
     SelectScene {
         #[serde(rename = "sceneId", default)]
         scene_id: Option<String>,
+    },
+    CrossfadeScene {
+        #[serde(rename = "sceneId")]
+        scene_id: String,
+        #[serde(default)]
+        duration: Option<f32>,
+    },
+    CrossfadeNext {
+        #[serde(default)]
+        duration: Option<f32>,
     },
     NextScene,
     PrevScene,

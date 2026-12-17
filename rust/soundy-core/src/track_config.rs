@@ -48,6 +48,29 @@ pub fn clean_hotkey(raw: &str) -> Option<String> {
     Some(clipped)
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PadCategory {
+    #[default]
+    Default,
+    Music,
+    Sfx,
+    Ambience,
+    Voice,
+}
+
+impl PadCategory {
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            PadCategory::Default => "",
+            PadCategory::Music => "MUS",
+            PadCategory::Sfx => "SFX",
+            PadCategory::Ambience => "AMB",
+            PadCategory::Voice => "VOX",
+        }
+    }
+}
+
 /// Per-sound playback defaults applied when triggering a pad.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +91,10 @@ pub struct TrackDefaults {
     pub duck_depth: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<String>,
+    #[serde(default)]
+    pub category: PadCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 impl Default for TrackDefaults {
@@ -81,6 +108,8 @@ impl Default for TrackDefaults {
             duck_role: DuckRole::Normal,
             duck_depth: default_duck_depth(),
             hotkey: None,
+            category: PadCategory::Default,
+            color: None,
         }
     }
 }
@@ -121,6 +150,8 @@ impl TrackDefaults {
             duck_role: self.duck_role,
             duck_depth,
             hotkey: self.hotkey.as_deref().and_then(clean_hotkey),
+            category: self.category,
+            color: self.color,
         }
     }
 
@@ -133,6 +164,8 @@ impl TrackDefaults {
             && self.duck_role == DuckRole::Normal
             && (self.duck_depth - 0.25).abs() < 0.001
             && self.hotkey.is_none()
+            && self.category == PadCategory::Default
+            && self.color.is_none()
     }
 }
 
@@ -451,6 +484,8 @@ mod tests {
                     duck_role: DuckRole::DuckOthers,
                     duck_depth: 0.4,
                     hotkey: Some(" F1 ".into()),
+                    category: PadCategory::Music,
+                    color: Some([0x3b, 0x82, 0xf6]),
                 },
             )
             .unwrap();

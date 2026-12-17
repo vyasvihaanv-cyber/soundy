@@ -24,6 +24,8 @@ use soundy_core::DuckRole;
 pub struct Decoded {
     buffer: SamplesBuffer,
     pub duration: f32,
+    pub peaks: Arc<[f32]>,
+    pub max_peak: f32,
 }
 
 impl Decoded {
@@ -36,6 +38,43 @@ impl Decoded {
     pub fn duration_ms(&self) -> u64 {
         (self.duration.max(0.0) * 1000.0) as u64
     }
+}
+
+fn compute_waveform_peaks(samples: &[f32], channels: usize, buckets: usize) -> (Arc<[f32]>, f32) {
+    let ch = channels.max(1);
+    let total_frames = samples.len() / ch;
+    let bucket_count = buckets.max(8);
+    if total_frames == 0 {
+        return (Arc::from(vec![0.0; bucket_count]), 0.0);
+    }
+    let mut out = vec![0.0f32; bucket_count];
+    let mut global_max = 0.0f32;
+    for (b_idx, slot) in out.iter_mut().enumerate() {
+        let start_frame = (b_idx * total_frames) / bucket_count;
+        let end_frame = (((b_idx + 1) * total_frames) / bucket_count).max(start_frame + 1).min(total_frames);
+        let mut peak = 0.0f32;
+        for frame in start_frame..end_frame {
+            let base = frame * ch;
+            for c in 0..ch {
+                if let Some(&s) = samples.get(base + c) {
+                    let abs = s.abs();
+                    if abs > peak {
+                        peak = abs;
+                    }
+                }
+            }
+        }
+        if peak > global_max {
+            global_max = peak;
+        }
+        *slot = peak;
+    }
+    if global_max > 0.001 {
+        for slot in &mut out {
+            *slot = (*slot / global_max).clamp(0.0, 1.0);
+        }
+    }
+    (Arc::from(out), global_max)
 }
 
 /// Decodes compressed or PCM audio bytes into an in-memory buffer.
@@ -52,10 +91,16 @@ where
     if samples.is_empty() {
         return Err("decode failed: no audio samples".to_string());
     }
+    let (peaks, max_peak) = compute_waveform_peaks(&samples, channels.get() as usize, 96);
     let frames = samples.len() as f32 / channels.get() as f32;
     let duration = duration_hint.unwrap_or(frames / sample_rate.get() as f32);
     let buffer = SamplesBuffer::new(channels, sample_rate, samples);
-    Ok(Decoded { buffer, duration })
+    Ok(Decoded {
+        buffer,
+        duration,
+        peaks,
+        max_peak,
+    })
 }
 
 /// Enumerates usable output device names on the host.
@@ -76,7 +121,20 @@ pub fn list_output_devices() -> Vec<String> {
     names
 }
 
-fn open_sink_named(preferred: Option<&str>) -> Option<MixerDeviceSink> {
+#[derive(Clone, Debug, Default)]
+pub struct AudioTelemetry {
+    pub main_sample_rate: u32,
+    pub main_channels: u16,
+    pub cue_sample_rate: u32,
+    pub cue_channels: u16,
+    pub clip_count: u64,
+    pub tick_ms_avg: f32,
+    pub tick_ms_max: f32,
+    pub active_voices: usize,
+    pub dying_voices: usize,
+}
+
+fn open_sink_named(preferred: Option<&str>) -> Option<(MixerDeviceSink, u32, u16)> {
     if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(devices) = cpal::default_host().output_devices() {
             for dev in devices {
@@ -85,16 +143,50 @@ fn open_sink_named(preferred: Option<&str>) -> Option<MixerDeviceSink> {
                     .map(|d| d.name().eq_ignore_ascii_case(target))
                     .unwrap_or(false);
                 if matches {
+                    let cfg = dev.default_output_config().ok();
+                    let sr = cfg.as_ref().map(|c| c.sample_rate()).unwrap_or(48_000);
+                    let ch = cfg.as_ref().map(|c| c.channels()).unwrap_or(2);
                     if let Ok(builder) = DeviceSinkBuilder::from_device(dev) {
                         if let Ok(sink) = builder.open_sink_or_fallback() {
-                            return Some(sink);
+                            return Some((sink, sr, ch));
                         }
                     }
                 }
             }
         }
     }
-    DeviceSinkBuilder::open_default_sink().ok()
+    let default_dev = cpal::default_host().default_output_device();
+    let cfg = default_dev.and_then(|d| d.default_output_config().ok());
+    let sr = cfg.as_ref().map(|c| c.sample_rate()).unwrap_or(48_000);
+    let ch = cfg.as_ref().map(|c| c.channels()).unwrap_or(2);
+    DeviceSinkBuilder::open_default_sink()
+        .ok()
+        .map(|s| (s, sr, ch))
+}
+
+/// Builds a short clean two-note chime buffer for testing output device routing.
+pub fn build_test_chime() -> Decoded {
+    let sample_rate = 48_000u32;
+    let total = (sample_rate as f32 * 0.42) as usize;
+    let mut samples = Vec::with_capacity(total * 2);
+    for i in 0..total {
+        let t = i as f32 / sample_rate as f32;
+        let freq = if t < 0.16 { 523.25 } else { 659.25 };
+        let local_t = if t < 0.16 { t } else { t - 0.16 };
+        let seg_len = if t < 0.16 { 0.16 } else { 0.26 };
+        let env = (local_t / 0.015).min(1.0) * (1.0 - local_t / seg_len).max(0.0).powf(1.5);
+        let v = (2.0 * std::f32::consts::PI * freq * t).sin() * 0.28 * env;
+        samples.push(v);
+        samples.push(v);
+    }
+    let (peaks, max_peak) = compute_waveform_peaks(&samples, 2, 96);
+    let buffer = SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(sample_rate).unwrap(), samples);
+    Decoded {
+        buffer,
+        duration: 0.42,
+        peaks,
+        max_peak,
+    }
 }
 
 /// Lock-free peak-metering wrapper around any `rodio::Source`.
@@ -255,6 +347,8 @@ pub struct SoundEngine {
     last_tick: Instant,
     pub audio_available: bool,
     pub cue_available: bool,
+    pub telemetry: AudioTelemetry,
+    was_clipping: bool,
 }
 
 impl SoundEngine {
@@ -268,15 +362,23 @@ impl SoundEngine {
         main_device: Option<String>,
         cue_device: Option<String>,
     ) -> Self {
-        let sink = open_sink_named(main_device.as_deref());
+        let opened_main = open_sink_named(main_device.as_deref());
+        let (sink, main_sample_rate, main_channels) = match opened_main {
+            Some((s, sr, ch)) => (Some(s), sr, ch),
+            None => (None, 0, 0),
+        };
         let audio_available = sink.is_some();
         if !audio_available {
             eprintln!("soundy-desktop: no audio output device; playback will be silent");
         }
-        let cue_sink = cue_device
+        let opened_cue = cue_device
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|name| open_sink_named(Some(name)));
+        let (cue_sink, cue_sample_rate, cue_channels) = match opened_cue {
+            Some((s, sr, ch)) => (Some(s), sr, ch),
+            None => (None, 0, 0),
+        };
         let cue_available = cue_sink.is_some();
         Self {
             sink,
@@ -295,6 +397,14 @@ impl SoundEngine {
             last_tick: Instant::now(),
             audio_available,
             cue_available,
+            telemetry: AudioTelemetry {
+                main_sample_rate,
+                main_channels,
+                cue_sample_rate,
+                cue_channels,
+                ..Default::default()
+            },
+            was_clipping: false,
         }
     }
 
@@ -315,13 +425,43 @@ impl SoundEngine {
         self.cue_device = cue_device.filter(|s| !s.trim().is_empty());
         let _ = self.stop_all(0.05);
         self.stop_all_cues();
-        self.sink = open_sink_named(self.main_device.as_deref());
+        let (sink, main_sr, main_ch) = match open_sink_named(self.main_device.as_deref()) {
+            Some((s, sr, ch)) => (Some(s), sr, ch),
+            None => (None, 0, 0),
+        };
+        self.sink = sink;
         self.audio_available = self.sink.is_some();
-        self.cue_sink = self
+        let (cue_sink, cue_sr, cue_ch) = match self
             .cue_device
             .as_deref()
-            .and_then(|name| open_sink_named(Some(name)));
+            .and_then(|name| open_sink_named(Some(name)))
+        {
+            Some((s, sr, ch)) => (Some(s), sr, ch),
+            None => (None, 0, 0),
+        };
+        self.cue_sink = cue_sink;
         self.cue_available = self.cue_sink.is_some();
+        self.telemetry.main_sample_rate = main_sr;
+        self.telemetry.main_channels = main_ch;
+        self.telemetry.cue_sample_rate = cue_sr;
+        self.telemetry.cue_channels = cue_ch;
+    }
+
+    /// Plays a gentle test chime onto either Main Out (`to_cue = false`) or PFL Cue (`to_cue = true`).
+    pub fn play_test_chime(&mut self, to_cue: bool) -> bool {
+        let chime = build_test_chime();
+        if to_cue {
+            self.preview_cue(&chime, 0.9)
+        } else {
+            let Some(sink) = &self.sink else {
+                return false;
+            };
+            let player = Player::connect_new(sink.mixer());
+            player.append(chime.buffer);
+            player.set_volume(if self.master_muted { 0.0 } else { self.master.max(0.25) });
+            self.cues.push(CueVoice { player });
+            true
+        }
     }
 
     fn make_player(&self, buffer: &SamplesBuffer, peak_bits: Arc<AtomicU32>) -> Option<Player> {
@@ -744,8 +884,25 @@ impl SoundEngine {
         self.master_peak = combined_peak.min(1.5).max(m_fall);
         if combined_peak >= 0.99 {
             self.clip_until = Some(now + Duration::from_millis(1500));
+            if !self.was_clipping {
+                self.telemetry.clip_count = self.telemetry.clip_count.saturating_add(1);
+            }
+            self.was_clipping = true;
+        } else {
+            self.was_clipping = false;
         }
         self.master_clipping = self.clip_until.map(|until| now < until).unwrap_or(false);
+        let tick_ms = now.elapsed().as_secs_f32() * 1000.0;
+        self.telemetry.tick_ms_avg = if self.telemetry.tick_ms_avg == 0.0 {
+            tick_ms
+        } else {
+            self.telemetry.tick_ms_avg * 0.9 + tick_ms * 0.1
+        };
+        if tick_ms > self.telemetry.tick_ms_max {
+            self.telemetry.tick_ms_max = tick_ms;
+        }
+        self.telemetry.active_voices = self.instances.len();
+        self.telemetry.dying_voices = self.dying.len();
 
         if !finished.is_empty() {
             let mut keep = Vec::with_capacity(self.instances.len() - finished.len());
