@@ -143,6 +143,11 @@ pub enum MixerCommand {
     Loop { iid: u64, value: bool },
     Seek { iid: u64, pos: f32 },
     Stop { iid: u64 },
+    FadeOut {
+        iid: u64,
+        #[serde(default)]
+        duration: Option<f32>,
+    },
     Master { value: f32 },
     MasterMute { value: bool },
     Play {
@@ -262,6 +267,15 @@ mod tests {
         assert_eq!(cmd, MixerCommand::Mute { iid: 2, value: true });
         let cmd: MixerCommand = serde_json::from_str(r#"{"action":"stop","iid":2}"#).unwrap();
         assert_eq!(cmd, MixerCommand::Stop { iid: 2 });
+        let cmd: MixerCommand =
+            serde_json::from_str(r#"{"action":"fadeOut","iid":2,"duration":2.0}"#).unwrap();
+        assert_eq!(
+            cmd,
+            MixerCommand::FadeOut {
+                iid: 2,
+                duration: Some(2.0)
+            }
+        );
         let cmd: MixerCommand = serde_json::from_str(r#"{"action":"master","value":0.8}"#).unwrap();
         assert_eq!(cmd, MixerCommand::Master { value: 0.8 });
         assert!(serde_json::from_str::<MixerCommand>(r#"{"action":"bogus"}"#).is_err());

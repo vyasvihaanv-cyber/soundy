@@ -763,16 +763,16 @@ impl MixerApp {
                 });
 
                 ui.add_space(8.0);
-                let btn_gap = 8.0;
-                let btn_w = ((ui.available_width() - btn_gap * 2.0) / 3.0).max(66.0);
+                let btn_gap = 6.0;
+                let btn_w = ((ui.available_width() - btn_gap * 3.0) / 4.0).max(52.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = btn_gap;
                     let mute_btn = if track.muted {
-                        Button::new(RichText::new("UNMUTE").size(12.0).strong().color(AMBER_DARK))
+                        Button::new(RichText::new("UNMUTE").size(11.0).strong().color(AMBER_DARK))
                             .fill(AMBER)
                             .stroke(Stroke::NONE)
                     } else {
-                        Button::new(RichText::new("MUTE").size(12.0).strong().color(TEXT))
+                        Button::new(RichText::new("MUTE").size(11.0).strong().color(TEXT))
                             .fill(BTN_BG)
                             .stroke(Stroke::new(1.0, LINE2))
                     }
@@ -791,7 +791,7 @@ impl MixerApp {
 
                     let loop_btn = Button::new(
                         RichText::new(if track.looping { "LOOP" } else { "1-SHOT" })
-                            .size(12.0)
+                            .size(11.0)
                             .strong()
                             .color(if track.looping { AMBER } else { TEXT }),
                     )
@@ -814,7 +814,21 @@ impl MixerApp {
                         }
                     }
 
-                    let stop = Button::new(RichText::new("STOP").size(12.0).strong().color(RED_SOFT))
+                    let fade_btn = Button::new(RichText::new("FADE OUT").size(10.5).strong().color(AMBER))
+                        .fill(AMBER_CHIP_BG)
+                        .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+                        .min_size(Vec2::new(btn_w, 40.0));
+                    if ui.add_enabled(can_mix, fade_btn).clicked() {
+                        self.send(MixerCommand::FadeOut {
+                            iid: track.iid,
+                            duration: Some(2.0),
+                        });
+                        if let Some(state) = &mut self.state {
+                            state.tracks.retain(|t| t.iid != track.iid);
+                        }
+                    }
+
+                    let stop = Button::new(RichText::new("STOP").size(11.0).strong().color(RED_SOFT))
                         .fill(RED_BG_DEEP)
                         .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
                         .min_size(Vec2::new(btn_w, 40.0));

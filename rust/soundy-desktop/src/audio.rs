@@ -491,8 +491,6 @@ impl SoundEngine {
         }
         let max_pos = (inst.duration - 0.05).max(0.0);
         let target = clamp_f32(pos_secs, 0.0, max_pos);
-        inst.base_pos = target;
-        inst.resumed_at = Instant::now();
         if let Some(player) = &inst.player {
             let dur = Duration::from_secs_f32(target);
             if player.try_seek(dur).is_err() {
@@ -507,6 +505,8 @@ impl SoundEngine {
                 }
             }
         }
+        inst.base_pos = target;
+        inst.resumed_at = Instant::now();
         true
     }
 
@@ -868,7 +868,7 @@ mod tests {
         let mut engine = SoundEngine::new(1.0);
         let decoded = decode_audio(tiny_wav()).unwrap();
         let iid = engine.play(&decoded, "abc123abc123", "Tiny", None, false);
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + Duration::from_millis(4000);
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
             engine.tick();

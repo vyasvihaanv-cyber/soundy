@@ -174,6 +174,7 @@ enum LiveAction {
     Mute(u64, bool),
     Loop(u64, bool),
     Seek(u64, f32),
+    FadeOut(u64, f32),
     Stop(u64),
     EditTrack(String),
 }
@@ -571,6 +572,12 @@ impl SoundyApp {
             }
             MixerCommand::Stop { iid } => {
                 if self.engine.stop_with_default_fade(iid) {
+                    self.request_state();
+                }
+            }
+            MixerCommand::FadeOut { iid, duration } => {
+                let fade = duration.unwrap_or(2.0).clamp(0.1, 10.0);
+                if self.engine.stop(iid, fade) {
                     self.request_state();
                 }
             }
@@ -1487,6 +1494,15 @@ impl SoundyApp {
     // ---- Playback -----------------------------------------------------------
 
     fn play_track(&mut self, track_id: &str, force_loop: Option<bool>) {
+        self.play_track_with_overrides(track_id, force_loop, None);
+    }
+
+    fn play_track_with_overrides(
+        &mut self,
+        track_id: &str,
+        force_loop: Option<bool>,
+        force_fade_in: Option<f32>,
+    ) {
         let decoded = match self.decoded.get(track_id) {
             Some(DecodedSlot::Ready { decoded, .. }) => decoded.clone(),
             Some(DecodedSlot::Error { message, .. }) => {
@@ -1524,7 +1540,7 @@ impl SoundyApp {
             PlayOptions {
                 gain: defaults.gain,
                 looping: force_loop.unwrap_or(defaults.looping),
-                fade_in: defaults.fade_in,
+                fade_in: force_fade_in.unwrap_or(defaults.fade_in),
                 fade_out: defaults.fade_out,
                 delay_secs: defaults.delay_secs,
                 duck_role: defaults.duck_role,
@@ -2877,6 +2893,13 @@ impl SoundyApp {
                                                         ));
                                                         ui.close();
                                                     }
+                                                    if ui.button("Fade out sound (2s)").clicked() {
+                                                        pad_action = Some(PadContextAction::FadeOut(
+                                                            track.id.clone(),
+                                                            2.0,
+                                                        ));
+                                                        ui.close();
+                                                    }
                                                 } else if ui.button("Play sound").clicked() {
                                                     pad_action = Some(PadContextAction::Play(
                                                         track.id.clone(),
@@ -2889,6 +2912,35 @@ impl SoundyApp {
                                                     ));
                                                     ui.close();
                                                 }
+                                                if ui.button("Fade in sound (2s)").clicked() {
+                                                    pad_action = Some(PadContextAction::FadeIn(
+                                                        track.id.clone(),
+                                                        None,
+                                                        2.0,
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                ui.menu_button("Fade in...", |ui| {
+                                                    for secs in [1.0f32, 2.0, 3.0, 5.0] {
+                                                        if ui.button(format!("Play with {secs:.0}s fade in")).clicked() {
+                                                            pad_action = Some(PadContextAction::FadeIn(
+                                                                track.id.clone(),
+                                                                None,
+                                                                secs,
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                    ui.separator();
+                                                    if ui.button("Loop with 2s fade in").clicked() {
+                                                        pad_action = Some(PadContextAction::FadeIn(
+                                                            track.id.clone(),
+                                                            Some(true),
+                                                            2.0,
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                });
                                                 if ui.button("Preview in headphones (PFL)").clicked() {
                                                     pad_action = Some(PadContextAction::PreviewCue(
                                                         track.id.clone(),
@@ -3055,6 +3107,13 @@ impl SoundyApp {
                             match act {
                                 PadContextAction::Play(id) => self.play_track(&id, None),
                                 PadContextAction::PlayLoop(id) => self.play_track(&id, Some(true)),
+                                PadContextAction::FadeIn(id, force_loop, secs) => {
+                                    self.play_track_with_overrides(&id, force_loop, Some(secs));
+                                }
+                                PadContextAction::FadeOut(id, secs) => {
+                                    self.engine.stop_track(&id, Some(secs));
+                                    self.request_state();
+                                }
                                 PadContextAction::PreviewCue(id) => self.preview_cue_track(&id),
                                 PadContextAction::Stop(id) => {
                                     self.engine.stop_track(&id, None);
@@ -3367,14 +3426,14 @@ impl SoundyApp {
                                             actions.push(LiveAction::Gain(row.iid, gain));
                                         }
                                         ui.add_space(5.0);
-                                        let gap = 6.0;
-                                        let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(52.0);
+                                        let gap = 5.0;
+                                        let btn_w = ((ui.available_width() - gap * 3.0) / 4.0).max(46.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap;
                                             let mute_btn = if row.muted {
                                                 Button::new(
                                                     RichText::new("UNMUTE")
-                                                        .size(10.5)
+                                                        .size(9.5)
                                                         .strong()
                                                         .color(AMBER_DARK),
                                                 )
@@ -3382,7 +3441,7 @@ impl SoundyApp {
                                                 .stroke(Stroke::NONE)
                                             } else {
                                                 Button::new(
-                                                    RichText::new("MUTE").size(10.5).color(TEXT),
+                                                    RichText::new("MUTE").size(9.5).color(TEXT),
                                                 )
                                                 .fill(BTN_BG)
                                                 .stroke(Stroke::new(1.0, LINE2))
@@ -3396,9 +3455,9 @@ impl SoundyApp {
                                                 RichText::new(if row.looping {
                                                     "LOOP"
                                                 } else {
-                                                    "ONE-SHOT"
+                                                    "1-SHOT"
                                                 })
-                                                .size(10.5)
+                                                .size(9.5)
                                                 .color(if row.looping { AMBER } else { TEXT }),
                                             )
                                             .fill(if row.looping { AMBER_CHIP_BG } else { BTN_BG })
@@ -3411,9 +3470,26 @@ impl SoundyApp {
                                                 actions.push(LiveAction::Loop(row.iid, !row.looping));
                                             }
 
+                                            let fade_btn = Button::new(
+                                                RichText::new("FADE")
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(AMBER),
+                                            )
+                                            .fill(AMBER_CHIP_BG)
+                                            .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+                                            .min_size(Vec2::new(btn_w, 26.0));
+                                            if ui
+                                                .add(fade_btn)
+                                                .on_hover_text("Fade out only this track (2.0s)")
+                                                .clicked()
+                                            {
+                                                actions.push(LiveAction::FadeOut(row.iid, 2.0));
+                                            }
+
                                             let stop_btn = Button::new(
                                                 RichText::new("STOP")
-                                                    .size(10.5)
+                                                    .size(9.5)
                                                     .strong()
                                                     .color(RED_SOFT),
                                             )
@@ -3453,6 +3529,10 @@ impl SoundyApp {
                                         ui.close();
                                     }
                                     ui.separator();
+                                    if ui.button("Fade out (2s)").clicked() {
+                                        actions.push(LiveAction::FadeOut(row.iid, 2.0));
+                                        ui.close();
+                                    }
                                     if ui.button(RichText::new("Stop").color(RED_SOFT)).clicked() {
                                         actions.push(LiveAction::Stop(row.iid));
                                         ui.close();
@@ -3481,6 +3561,11 @@ impl SoundyApp {
                                 }
                                 LiveAction::Seek(iid, pos) => {
                                     if self.engine.seek(iid, pos) {
+                                        self.request_state();
+                                    }
+                                }
+                                LiveAction::FadeOut(iid, fade) => {
+                                    if self.engine.stop(iid, fade) {
                                         self.request_state();
                                     }
                                 }
@@ -5319,6 +5404,8 @@ enum SceneContextAction {
 enum PadContextAction {
     Play(String),
     PlayLoop(String),
+    FadeIn(String, Option<bool>, f32),
+    FadeOut(String, f32),
     PreviewCue(String),
     Stop(String),
     Rename(Track),

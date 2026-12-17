@@ -596,20 +596,31 @@
     .track-actions {
       margin-top: 4px;
       display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 7px;
+    }
+    @media (min-width: 400px) {
+      .track-actions {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
     }
     .btn-mute,
     .btn-loop,
+    .btn-fade,
     .btn-stop {
       min-height: 40px;
       padding: 6px 8px;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
       border-radius: 8px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .btn-fade {
+      background: var(--amber-chip-bg);
+      border-color: var(--amber-chip-border);
+      color: var(--amber);
     }
     .btn-mute.on,
     .btn-loop.on {
@@ -1278,6 +1289,7 @@
           fader: null,
           muteBtn: null,
           loopBtn: null,
+          fadeBtn: null,
           stopBtn: null,
         };
 
@@ -1371,6 +1383,16 @@
           send({ action: 'loop', iid: track.iid, value: card.looping });
         });
 
+        const fadeBtn = document.createElement('button');
+        fadeBtn.type = 'button';
+        fadeBtn.className = 'btn-fade';
+        fadeBtn.textContent = 'FADE OUT';
+        fadeBtn.addEventListener('click', () => {
+          if (!canMix()) return;
+          card.el.classList.add('stopping');
+          send({ action: 'fadeOut', iid: track.iid, duration: 2.0 });
+        });
+
         const stopBtn = document.createElement('button');
         stopBtn.type = 'button';
         stopBtn.className = 'btn-stop';
@@ -1380,9 +1402,10 @@
           card.el.classList.add('stopping');
           send({ action: 'stop', iid: card.iid });
         });
-        actions.append(muteBtn, loopBtn, stopBtn);
+        actions.append(muteBtn, loopBtn, fadeBtn, stopBtn);
         card.muteBtn = muteBtn;
         card.loopBtn = loopBtn;
+        card.fadeBtn = fadeBtn;
         card.stopBtn = stopBtn;
 
         el.append(head, seekWrap, meta, vuRail, volHead, faderWrap, actions);
@@ -1669,6 +1692,7 @@
           card.seekWrap.classList.toggle('disabled', !mixAllowed);
           card.muteBtn.disabled = !mixAllowed;
           card.loopBtn.disabled = !mixAllowed;
+          card.fadeBtn.disabled = !mixAllowed;
           card.stopBtn.disabled = !mixAllowed;
 
           const gain = clamp(t.gain ?? 1.0, 0, MAX_GAIN);

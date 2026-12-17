@@ -348,6 +348,7 @@ fn command_allowed(permission: MixerPermission, payload: &Value) -> bool {
                 | MixerCommand::Loop { .. }
                 | MixerCommand::Seek { .. }
                 | MixerCommand::Stop { .. }
+                | MixerCommand::FadeOut { .. }
                 | MixerCommand::Master { .. }
                 | MixerCommand::MasterMute { .. }
                 | MixerCommand::StopAll,
