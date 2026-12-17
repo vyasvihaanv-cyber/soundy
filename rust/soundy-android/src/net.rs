@@ -9,12 +9,14 @@ use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use soundy_core::bt_proto::BtDeviceInfo;
 use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
     DesktopState, DiscoveryReply, InfoResponse, LibraryResponse, MixerCommand, TrackConfig,
     UpdateCheck, DISCOVERY_APP, DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
 };
 
+use crate::bt::BtSessionHandle;
 use crate::updater::InstallOutcome;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -38,6 +40,9 @@ pub enum NetCommand {
     Disconnect,
     RefreshLibrary,
     Send(MixerCommand),
+    ScanBluetooth,
+    ConnectBluetooth { address: String, name: String },
+    OpenBluetoothSettings,
     CheckUpdate,
     InstallUpdate { url: String },
 }
@@ -53,6 +58,7 @@ pub enum NetEvent {
     MidiStatus(MidiStatusSummary),
     PinRequired(bool),
     Toast(String),
+    BluetoothDevices(Result<Vec<BtDeviceInfo>, String>),
     UpdateChecked(Result<UpdateCheck, String>),
     UpdateProgress { done: u64, total: u64 },
     UpdateFinished(Result<InstallOutcome, String>),
@@ -84,6 +90,17 @@ impl NetHandle {
     }
     pub fn send(&self, cmd: MixerCommand) {
         let _ = self.tx.send(NetCommand::Send(cmd));
+    }
+    pub fn scan_bluetooth(&self) {
+        let _ = self.tx.send(NetCommand::ScanBluetooth);
+    }
+    pub fn connect_bluetooth(&self, address: String, name: String) {
+        let _ = self
+            .tx
+            .send(NetCommand::ConnectBluetooth { address, name });
+    }
+    pub fn open_bluetooth_settings(&self) {
+        let _ = self.tx.send(NetCommand::OpenBluetoothSettings);
     }
     pub fn check_update(&self) {
         let _ = self.tx.send(NetCommand::CheckUpdate);
@@ -129,6 +146,7 @@ async fn run(
     let mut current_pin: String = String::new();
     let mut cmd_tx: Option<UnboundedSender<MixerCommand>> = None;
     let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut bt_session: Option<BtSessionHandle> = None;
     let mut install_in_flight = false;
     let (inner_tx, mut inner_rx) = unbounded_channel::<NetEvent>();
 
@@ -148,6 +166,9 @@ async fn run(
                             )));
                             continue;
                         }
+                        if let Some(bt) = bt_session.take() {
+                            bt.close();
+                        }
                         current_base = Some(base.clone());
                         restart_ws(&mut ws_task, &mut cmd_tx, base.clone(), current_pin.clone(), inner_tx.clone());
                         spawn_sync_rest(base.clone(), inner_tx.clone());
@@ -155,7 +176,9 @@ async fn run(
                     }
                     NetCommand::SetPin(pin) => {
                         current_pin = pin.trim().to_string();
-                        if let Some(base) = current_base.clone() {
+                        if let Some(bt) = &bt_session {
+                            bt.send_hello(Some(current_pin.clone()));
+                        } else if let Some(base) = current_base.clone() {
                             restart_ws(&mut ws_task, &mut cmd_tx, base.clone(), current_pin.clone(), inner_tx.clone());
                             spawn_sync_rest(base.clone(), inner_tx.clone());
                             emit(&ev, &ctx, NetEvent::Status(ConnStatus::Connecting(base)));
@@ -184,18 +207,60 @@ async fn run(
                         if let Some(task) = ws_task.take() {
                             task.abort();
                         }
+                        if let Some(bt) = bt_session.take() {
+                            bt.close();
+                        }
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Disconnected));
                         emit(&ev, &ctx, NetEvent::State(None));
                     }
                     NetCommand::RefreshLibrary => {
-                        if let Some(base) = current_base.clone() {
+                        if let Some(bt) = &bt_session {
+                            bt.request_sync();
+                        } else if let Some(base) = current_base.clone() {
                             spawn_sync_rest(base, inner_tx.clone());
                         }
                     }
                     NetCommand::Send(command) => {
-                        if let Some(tx) = &cmd_tx {
+                        if let Some(bt) = &bt_session {
+                            bt.send_command(command);
+                        } else if let Some(tx) = &cmd_tx {
                             let _ = tx.send(command);
                         }
+                    }
+                    NetCommand::ScanBluetooth => {
+                        let ev_c = ev.clone();
+                        let ctx_c = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let res = crate::bt::list_paired_devices();
+                            emit(&ev_c, &ctx_c, NetEvent::BluetoothDevices(res));
+                        });
+                    }
+                    NetCommand::ConnectBluetooth { address, name } => {
+                        current_base = None;
+                        cmd_tx = None;
+                        if let Some(task) = ws_task.take() {
+                            task.abort();
+                        }
+                        if let Some(bt) = bt_session.take() {
+                            bt.close();
+                        }
+                        emit(
+                            &ev,
+                            &ctx,
+                            NetEvent::Status(ConnStatus::Connecting(format!("bt://{name}"))),
+                        );
+                        let handle = crate::bt::spawn_bt_session(
+                            address,
+                            name,
+                            current_pin.clone(),
+                            inner_tx.clone(),
+                        );
+                        bt_session = Some(handle);
+                    }
+                    NetCommand::OpenBluetoothSettings => {
+                        tokio::task::spawn_blocking(|| {
+                            let _ = crate::bt::open_bluetooth_settings();
+                        });
                     }
                     NetCommand::CheckUpdate => {
                         let ev_c = ev.clone();
@@ -237,6 +302,9 @@ async fn run(
                 let Some(event) = event else { break; };
                 match event {
                     NetEvent::Discovered(url) => {
+                        if let Some(bt) = bt_session.take() {
+                            bt.close();
+                        }
                         current_base = Some(url.clone());
                         restart_ws(&mut ws_task, &mut cmd_tx, url.clone(), current_pin.clone(), inner_tx.clone());
                         spawn_sync_rest(url.clone(), inner_tx.clone());
@@ -563,7 +631,10 @@ fn discover_once(timeout: Duration) -> Option<String> {
                     }
                 }
                 let oct = v4.ip.octets();
-                if soundy_core::classify_interface_kind(&iface.name) == "usb_tether" {
+                if matches!(
+                    soundy_core::classify_interface_kind(&iface.name),
+                    "usb_tether" | "bt_pan"
+                ) {
                     let gw = Ipv4Addr::new(oct[0], oct[1], oct[2], 1);
                     if !peer_candidates.contains(&gw) {
                         peer_candidates.push(gw);

@@ -132,9 +132,21 @@ pub fn lan_address() -> Ipv4Addr {
 }
 
 /// Classifies a local network interface adapter into `"usb_tether"`,
-/// `"wifi"`, `"ethernet"`, or `"other"`.
+/// `"bt_pan"`, `"wifi"`, `"ethernet"`, or `"other"`.
 pub fn classify_interface_kind(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
+    if [
+        "bluetooth",
+        "bnep",
+        "bt-pan",
+        "btpan",
+        "personal area",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "bt_pan";
+    }
     if [
         "rndis",
         "remote ndis",
@@ -184,7 +196,11 @@ pub fn all_lan_addresses_classified() -> Vec<(String, Ipv4Addr, &'static str)> {
             continue;
         }
         let kind = classify_interface_kind(&name);
-        let boost = if kind == "usb_tether" { 8 } else { 0 };
+        let boost = match kind {
+            "usb_tether" => 8,
+            "bt_pan" => 6,
+            _ => 0,
+        };
         candidates.push((score(&lower, ip) + boost, name, ip, kind));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
@@ -244,6 +260,14 @@ mod tests {
         assert!(value["url"].as_str().unwrap().ends_with(":4400/mixer"));
         assert!(value["name"].as_str().is_some());
         assert_eq!(value["version"], "0.3.0");
+    }
+
+    #[test]
+    fn classifies_bt_pan_and_usb_tether_adapters() {
+        assert_eq!(classify_interface_kind("Bluetooth Network Connection"), "bt_pan");
+        assert_eq!(classify_interface_kind("bnep0"), "bt_pan");
+        assert_eq!(classify_interface_kind("Remote NDIS based Internet Sharing Device"), "usb_tether");
+        assert_eq!(classify_interface_kind("Wi-Fi"), "wifi");
     }
 
     #[test]

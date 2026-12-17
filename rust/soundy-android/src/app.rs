@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Grid, Label, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
 };
+use soundy_core::bt_proto::BtDeviceInfo;
 use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
     is_newer_version, theme, DesktopState, InfoResponse, MixerCommand, MixerPermission, Scene,
@@ -92,6 +93,10 @@ pub struct MixerApp {
     haptics_enabled: bool,
     volume_mode: VolumeKeyMode,
     midi_guide_open: bool,
+    bt_open: bool,
+    bt_scanning: bool,
+    bt_devices: Vec<BtDeviceInfo>,
+    bt_error: Option<String>,
 }
 
 impl MixerApp {
@@ -133,6 +138,10 @@ impl MixerApp {
             haptics_enabled: true,
             volume_mode: VolumeKeyMode::MasterGain,
             midi_guide_open: false,
+            bt_open: false,
+            bt_scanning: false,
+            bt_devices: Vec::new(),
+            bt_error: None,
         }
     }
 
@@ -199,6 +208,22 @@ impl MixerApp {
                 }
                 NetEvent::Toast(msg) => {
                     self.toast = Some((msg, Instant::now()));
+                }
+                NetEvent::BluetoothDevices(res) => {
+                    self.bt_scanning = false;
+                    match res {
+                        Ok(list) => {
+                            self.bt_error = if list.is_empty() {
+                                Some("No paired devices found. Pair your laptop in Android Bluetooth Settings first.".into())
+                            } else {
+                                None
+                            };
+                            self.bt_devices = list;
+                        }
+                        Err(err) => {
+                            self.bt_error = Some(err);
+                        }
+                    }
                 }
                 NetEvent::UpdateChecked(res) => {
                     self.update_checking = false;
@@ -384,12 +409,20 @@ impl MixerApp {
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             if let ConnStatus::Connected(url) = &self.status {
-                                let via = if url == USB_TUNNEL_URL { "USB" } else { "Wi-Fi" };
+                                let via = if url.starts_with("bt://") {
+                                    "BT"
+                                } else if url == USB_TUNNEL_URL {
+                                    "USB"
+                                } else {
+                                    "Wi-Fi"
+                                };
+                                let shown = url
+                                    .trim_start_matches("http://")
+                                    .trim_start_matches("bt://");
                                 ui.add(
                                     Label::new(
                                         RichText::new(format!(
-                                            "{via}: {}  (Mixers: {})",
-                                            url.trim_start_matches("http://"),
+                                            "{via}: {shown}  (Mixers: {})",
                                             self.mixers
                                         ))
                                         .size(11.5)
@@ -438,6 +471,13 @@ impl MixerApp {
                         self.server_input = USB_TUNNEL_URL.to_string();
                         self.net.connect_usb();
                     }
+                    let bt_lbl = if self.bt_scanning { "Scanning BT..." } else { "Bluetooth" };
+                    if ui.add(secondary_button(bt_lbl)).clicked() {
+                        self.bt_open = true;
+                        self.bt_scanning = true;
+                        self.bt_error = None;
+                        self.net.scan_bluetooth();
+                    }
                     if matches!(
                         self.status,
                         ConnStatus::Connected(_) | ConnStatus::Connecting(_)
@@ -459,10 +499,72 @@ impl MixerApp {
                     }
                 }
 
+                if self.bt_open {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(PANEL2)
+                        .stroke(Stroke::new(1.0, LINE2))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("PAIRED BLUETOOTH LAPTOPS")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(AMBER),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(small_button("Hide")).clicked() {
+                                        self.bt_open = false;
+                                    }
+                                    if ui.add(small_button("BT Settings")).clicked() {
+                                        self.net.open_bluetooth_settings();
+                                    }
+                                    if ui
+                                        .add_enabled(!self.bt_scanning, small_button("Rescan"))
+                                        .clicked()
+                                    {
+                                        self.bt_scanning = true;
+                                        self.bt_error = None;
+                                        self.net.scan_bluetooth();
+                                    }
+                                });
+                            });
+                            if let Some(err) = &self.bt_error {
+                                ui.add_space(4.0);
+                                ui.add(Label::new(RichText::new(err).size(11.0).color(AMBER)).wrap());
+                            }
+                            if !self.bt_devices.is_empty() {
+                                ui.add_space(6.0);
+                                let mut connect_dev: Option<BtDeviceInfo> = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    for dev in &self.bt_devices {
+                                        if ui.add(primary_button(&dev.name)).clicked() {
+                                            connect_dev = Some(dev.clone());
+                                        }
+                                    }
+                                });
+                                if let Some(dev) = connect_dev {
+                                    self.server_input = format!("bt://{}", dev.name);
+                                    self.bt_open = false;
+                                    self.net.connect_bluetooth(dev.address, dev.name);
+                                }
+                            }
+                        });
+                }
+
                 ui.add_space(6.0);
                 let detail = match &self.status {
                     ConnStatus::Connected(url) => {
-                        let via = if url == USB_TUNNEL_URL { " via USB" } else { "" };
+                        let via = if url.starts_with("bt://") {
+                            " via Bluetooth"
+                        } else if url == USB_TUNNEL_URL {
+                            " via USB"
+                        } else {
+                            ""
+                        };
                         format!(
                             "Connected{via} to {url} (Mixers: {}, Desktops: {})",
                             self.mixers, self.desktops
@@ -586,7 +688,7 @@ impl MixerApp {
 
     fn laptop_apk_update(&self) -> Option<(String, String)> {
         let base = match &self.status {
-            ConnStatus::Connected(url) => url,
+            ConnStatus::Connected(url) if !url.starts_with("bt://") => url,
             _ => return None,
         };
         let info = self.info.as_ref()?;

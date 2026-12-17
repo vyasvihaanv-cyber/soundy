@@ -5,6 +5,7 @@
 //! the library scanner, the manual scene store, zip import, the UDP discovery
 //! helpers and the wire protocol types.
 
+pub mod bt_proto;
 pub mod cues;
 pub mod discovery;
 pub mod import;

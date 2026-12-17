@@ -14,15 +14,17 @@ use eframe::egui::{
     Vec2,
 };
 use qrcode::{Color as QrColor, QrCode};
+use soundy_core::bt_proto::BtStatusSummary;
 use soundy_core::midi_proto::{MidiPacket, MidiStatusSummary};
 use soundy_core::{
     clean_hotkey, clean_name, natural_cmp, now_ms, random_hex, theme, AddressInfo, DesktopState,
-    DuckRole, InfoResponse, MixerCommand, MixerPermission, NextSceneState, PadCategory,
-    PairingResponse, Scene, SceneState, ScriptCue, Track, TrackConfig, TrackDefaults,
+    DuckRole, InfoResponse, LibraryResponse, MixerCommand, MixerPermission, NextSceneState,
+    PadCategory, PairingResponse, Scene, SceneState, ScriptCue, Track, TrackConfig, TrackDefaults,
     TrackEditRequest, TrackState, UpdateCheck,
 };
 
 use crate::audio::{list_output_devices, Decoded, PlayOptions, SoundEngine};
+use crate::bt::{BtEvent, BtHandle, BtSyncSnapshot};
 use crate::midi::{MidiEvent, MidiHandle};
 use crate::net::{spawn_net, ImportSource, NetConfig, NetEvent, NetHandle};
 use crate::pdf_view::PdfViewerState;
@@ -265,6 +267,10 @@ pub struct SoundyApp {
     midi_learn_target: Option<MidiTarget>,
     midi_guide_open: bool,
     last_midi_seen: Option<String>,
+    bt: Option<BtHandle>,
+    bt_rx: Option<Receiver<BtEvent>>,
+    bt_summary: BtStatusSummary,
+    bt_open: bool,
     tray: Option<TrayHandle>,
     quitting_from_tray: bool,
     update_open: bool,
@@ -376,6 +382,10 @@ impl SoundyApp {
             midi_learn_target: None,
             midi_guide_open: false,
             last_midi_seen: None,
+            bt: None,
+            bt_rx: None,
+            bt_summary: BtStatusSummary::default(),
+            bt_open: false,
             tray: None,
             quitting_from_tray: false,
             update_open: false,
@@ -416,8 +426,28 @@ impl SoundyApp {
     // ---- Networking / state -------------------------------------------------
 
     fn drain_events(&mut self) {
+        let mut had = false;
         while let Ok(event) = self.events.try_recv() {
+            had = true;
             self.handle_event(event);
+        }
+        if had {
+            self.sync_bt_snapshot();
+        }
+    }
+
+    fn drain_bt(&mut self) {
+        let mut cmds = Vec::new();
+        if let Some(rx) = &self.bt_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    BtEvent::Status(summary) => self.bt_summary = summary,
+                    BtEvent::Command(cmd) => cmds.push(cmd),
+                }
+            }
+        }
+        for cmd in cmds {
+            self.handle_command(cmd);
         }
     }
 
@@ -879,7 +909,29 @@ impl SoundyApp {
         if let Some(midi) = &self.midi {
             midi.send_state(state.clone());
         }
+        if let Some(bt) = &self.bt {
+            bt.send_state(state.clone(), self.mixers, self.desktops);
+        }
         self.net.send_state(state);
+    }
+
+    fn sync_bt_snapshot(&self) {
+        let Some(bt) = &self.bt else {
+            return;
+        };
+        let Some(info) = &self.info else {
+            return;
+        };
+        bt.sync_snapshot(BtSyncSnapshot {
+            info: info.clone(),
+            library: LibraryResponse {
+                tracks: self.library.clone(),
+                scenes: self.scenes.clone(),
+            },
+            track_config: self.track_config.clone(),
+            pin: self.prefs.pairing_pin.clone(),
+            permission: self.prefs.mixer_permission,
+        });
     }
 
     fn build_state(&self) -> DesktopState {
@@ -2190,6 +2242,9 @@ impl SoundyApp {
         if let Some(mut midi) = self.midi.take() {
             midi.shutdown();
         }
+        if let Some(mut bt) = self.bt.take() {
+            bt.shutdown();
+        }
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
@@ -2217,6 +2272,7 @@ impl SoundyApp {
             || self.confirm_delete_track.is_some()
             || self.pair_open
             || self.usb_open
+            || self.bt_open
             || self.update_open
             || self.diagnostics_open
             || self.shortcuts_open
@@ -2619,6 +2675,14 @@ impl SoundyApp {
             });
 
             ui.menu_button("Phone", |ui| {
+                if ui.button("Connect via Bluetooth...").clicked() {
+                    self.bt_open = true;
+                    if let Some(bt) = &self.bt {
+                        bt.rescan();
+                    }
+                    self.net.fetch_addresses();
+                    ui.close();
+                }
                 if ui.button("Connect over USB...").clicked() {
                     self.open_usb();
                     ui.close();
@@ -2707,6 +2771,33 @@ impl SoundyApp {
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add(usb_btn).clicked() {
                 self.open_usb();
+            }
+
+            let bt_connected = self.bt_summary.connected_clients;
+            let bt_text = if bt_connected > 0 {
+                format!("BT: {bt_connected} linked")
+            } else {
+                "Bluetooth".to_string()
+            };
+            let bt_btn = Button::new(
+                RichText::new(bt_text).size(11.0).color(if bt_connected > 0 {
+                    GREEN
+                } else {
+                    TEXT
+                }),
+            )
+            .fill(if bt_connected > 0 { GREEN_BG } else { BTN_BG })
+            .stroke(Stroke::new(
+                1.0,
+                if bt_connected > 0 { GREEN_BORDER } else { LINE2 },
+            ))
+            .min_size(Vec2::new(0.0, 26.0));
+            if ui.add(bt_btn).clicked() {
+                self.bt_open = true;
+                if let Some(bt) = &self.bt {
+                    bt.rescan();
+                }
+                self.net.fetch_addresses();
             }
 
             let pair_btn = Button::new(RichText::new("Phone / WebUI").size(11.0).strong().color(AMBER))
@@ -2843,14 +2934,19 @@ impl SoundyApp {
             }
         };
         let (load_text, load_color) = self.load_status();
-        let mixer_label = if !self.connected {
+        let total_mixers = self.mixers + self.bt_summary.connected_clients;
+        let mixer_label = if !self.connected && self.bt_summary.connected_clients == 0 {
             "remote offline".to_string()
-        } else if self.mixers == 0 {
+        } else if total_mixers == 0 {
             "no mixers".to_string()
-        } else if self.mixers == 1 {
-            "1 mixer".to_string()
+        } else if total_mixers == 1 {
+            if self.bt_summary.connected_clients == 1 && self.mixers == 0 {
+                "1 mixer (BT)".to_string()
+            } else {
+                "1 mixer".to_string()
+            }
         } else {
-            format!("{} mixers", self.mixers)
+            format!("{total_mixers} mixers")
         };
         let dot_color = if self.connected { GREEN } else { AMBER };
         if self
@@ -5201,6 +5297,189 @@ impl SoundyApp {
             self.net.delete_track(track.id);
         } else if cancel || modal.should_close() {
             self.confirm_delete_track = None;
+        }
+    }
+
+    fn bt_modal(&mut self, ctx: &egui::Context) {
+        if !self.bt_open {
+            return;
+        }
+        let mut close = false;
+        let mut rescan = false;
+        let summary = self.bt_summary.clone();
+        let pan_addrs: Vec<&AddressInfo> = self
+            .addresses
+            .iter()
+            .filter(|a| a.kind == "bt_pan")
+            .collect();
+        let (modal_w, modal_h) = modal_bounds(ctx, 520.0);
+
+        let modal = egui::Modal::new(egui::Id::unique("bt_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    RichText::new("Connect Phone via Bluetooth")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT),
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(small_button("Rescan")).clicked() {
+                        rescan = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "Connect your Android phone directly over Classic Bluetooth (RFCOMM) — no Wi-Fi router, no hotspot, and no USB cable required.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            ScrollArea::vertical()
+                .id_salt("bt_modal_scroll")
+                .max_height((modal_h - 110.0).max(160.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(PANEL2)
+                        .stroke(Stroke::new(
+                            1.0,
+                            if summary.connected_clients > 0 || summary.radio_ready {
+                                GREEN_BORDER
+                            } else {
+                                RED_BORDER
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let radio_lbl = summary
+                                .radio_name
+                                .as_deref()
+                                .unwrap_or("Bluetooth Radio");
+                            let status_lbl = if summary.radio_ready {
+                                format!(
+                                    "{radio_lbl}: Ready (RFCOMM ch {})  |  {} phone(s) connected",
+                                    summary.channel.unwrap_or(0),
+                                    summary.connected_clients
+                                )
+                            } else {
+                                "Windows Bluetooth Radio Off / Unavailable".to_string()
+                            };
+                            ui.label(
+                                RichText::new(status_lbl)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if summary.radio_ready { GREEN } else { RED_SOFT }),
+                            );
+                            if let Some(note) = &summary.note {
+                                ui.add_space(4.0);
+                                ui.add(Label::new(RichText::new(note).size(10.5).color(DIM)).wrap());
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("PAIRED PHONES ({})", summary.paired_devices.len()))
+                            .size(10.5)
+                            .strong()
+                            .color(DIM),
+                    );
+                    ui.add_space(4.0);
+                    if summary.paired_devices.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No paired Bluetooth devices found. Pair your phone once in Windows Settings -> Bluetooth & devices, then open Soundy Mixer on Android and tap Bluetooth.",
+                            )
+                            .size(11.0)
+                            .color(DIM2),
+                        );
+                    } else {
+                        for dev in &summary.paired_devices {
+                            Frame::new()
+                                .fill(PANEL2)
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&dev.name)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(TEXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(&dev.address)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(DIM2),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if dev.connected {
+                                                ui.label(
+                                                    RichText::new("LINKED")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(GREEN),
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
+
+                    if !pan_addrs.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("BLUETOOTH TETHERING (PAN) NETWORK")
+                                .size(10.5)
+                                .strong()
+                                .color(AMBER),
+                        );
+                        ui.add_space(4.0);
+                        for addr in pan_addrs {
+                            ui.label(
+                                RichText::new(format!("{}  ({})", addr.url, addr.name))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT),
+                            );
+                        }
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if rescan {
+            if let Some(bt) = &self.bt {
+                bt.rescan();
+            }
+            self.net.fetch_addresses();
+        }
+        if close || modal.should_close() {
+            self.bt_open = false;
         }
     }
 
@@ -7608,12 +7887,19 @@ impl eframe::App for SoundyApp {
             self.midi = Some(midi);
             self.midi_rx = Some(midi_rx);
         }
+        if self.bt.is_none() && self.persist_prefs {
+            let (bt, bt_rx) = BtHandle::spawn();
+            self.bt = Some(bt);
+            self.bt_rx = Some(bt_rx);
+            self.sync_bt_snapshot();
+        }
         if self.persist_prefs && !self.update_checked_startup {
             self.update_checked_startup = true;
             self.update_checking = true;
             self.net.check_update();
         }
         self.drain_midi();
+        self.drain_bt();
         while let Some(cmd) = self.tray.as_ref().and_then(|t| t.try_recv()) {
             match cmd {
                 TrayCommand::Open => {
@@ -7789,6 +8075,7 @@ impl eframe::App for SoundyApp {
         self.audio_settings_modal(&ctx);
         self.access_control_modal(&ctx);
         self.usb_modal(&ctx);
+        self.bt_modal(&ctx);
         self.update_modal(&ctx);
         self.diagnostics_modal(&ctx);
         self.cue_editor_modal(&ctx);

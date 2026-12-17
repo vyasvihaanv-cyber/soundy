@@ -7,6 +7,7 @@
 
 mod app;
 mod audio;
+mod bt;
 mod midi;
 mod net;
 mod pdf_view;

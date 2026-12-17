@@ -24,7 +24,15 @@ rfd = "0.15"
 qrcode = "0.14"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Data_Pdf", "Storage_Streams", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Win32_System_Com",
+    "Win32_Foundation",
+    "Win32_Devices_Bluetooth",
+    "Win32_Networking_WinSock",
+] }
 
 [build-dependencies]
 png = "0.18"
