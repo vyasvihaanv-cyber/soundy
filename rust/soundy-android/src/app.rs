@@ -8,11 +8,12 @@ use eframe::egui::{
 };
 use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
-    theme, DesktopState, InfoResponse, MixerCommand, MixerPermission, Scene, Track, TrackConfig,
-    TrackState,
+    is_newer_version, theme, DesktopState, InfoResponse, MixerCommand, MixerPermission, Scene,
+    Track, TrackConfig, TrackState, UpdateCheck,
 };
 
 use crate::net::{fmt_time, spawn_net, ConnStatus, NetEvent, NetHandle, USB_TUNNEL_URL};
+use crate::updater::{desktop_apk_url, format_progress_label, open_url, InstallOutcome};
 
 const fn c32(rgb: theme::Rgb) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
@@ -73,6 +74,13 @@ pub struct MixerApp {
     pin_required: bool,
     pin_input: String,
     midi_status: MidiStatusSummary,
+    update_check: Option<UpdateCheck>,
+    update_checking: bool,
+    update_manual_check: bool,
+    update_error: Option<String>,
+    update_downloading: bool,
+    update_progress: (u64, u64),
+    update_dismissed: bool,
 }
 
 impl MixerApp {
@@ -80,6 +88,7 @@ impl MixerApp {
         configure_style(&cc.egui_ctx);
         let (net, events) = spawn_net(cc.egui_ctx.clone());
         net.discover();
+        net.check_update();
         Self {
             net,
             events,
@@ -102,6 +111,13 @@ impl MixerApp {
             pin_required: false,
             pin_input: String::new(),
             midi_status: crate::midi::probe_midi_status(),
+            update_check: None,
+            update_checking: true,
+            update_manual_check: false,
+            update_error: None,
+            update_downloading: false,
+            update_progress: (0, 0),
+            update_dismissed: false,
         }
     }
 
@@ -165,6 +181,62 @@ impl MixerApp {
                 }
                 NetEvent::Toast(msg) => {
                     self.toast = Some((msg, Instant::now()));
+                }
+                NetEvent::UpdateChecked(res) => {
+                    self.update_checking = false;
+                    let manual = self.update_manual_check;
+                    self.update_manual_check = false;
+                    match res {
+                        Ok(check) => {
+                            self.update_error = None;
+                            if check.update_available {
+                                self.update_dismissed = false;
+                            } else if manual {
+                                self.toast = Some((
+                                    format!("Up to date (v{})", check.current_version),
+                                    Instant::now(),
+                                ));
+                            }
+                            self.update_check = Some(check);
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_error = Some(err.clone());
+                                self.update_dismissed = false;
+                                self.toast = Some((err, Instant::now()));
+                            }
+                        }
+                    }
+                }
+                NetEvent::UpdateProgress { done, total } => {
+                    self.update_downloading = true;
+                    self.update_progress = (done, total);
+                }
+                NetEvent::UpdateFinished(res) => {
+                    self.update_downloading = false;
+                    match res {
+                        Ok(InstallOutcome::PromptLaunched) => {
+                            self.update_error = None;
+                            self.toast = Some((
+                                "Installer opened — confirm Update on your phone.".into(),
+                                Instant::now(),
+                            ));
+                        }
+                        Ok(InstallOutcome::PermissionSettingsOpened) => {
+                            self.update_error = Some(
+                                "Enable 'Allow from this source' in Settings, then tap Install again."
+                                    .into(),
+                            );
+                            self.toast = Some((
+                                "Allow installs from Soundy, then tap Install again.".into(),
+                                Instant::now(),
+                            ));
+                        }
+                        Err(err) => {
+                            self.update_error = Some(err.clone());
+                            self.toast = Some((err, Instant::now()));
+                        }
+                    }
                 }
             }
         }
@@ -415,6 +487,171 @@ impl MixerApp {
                             || (pin_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                         if submit_pin {
                             self.net.set_pin(self.pin_input.clone());
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let check_lbl = if self.update_checking {
+                            "Checking..."
+                        } else {
+                            "Check Updates"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.update_checking && !self.update_downloading,
+                                small_button(check_lbl),
+                            )
+                            .clicked()
+                        {
+                            self.update_checking = true;
+                            self.update_manual_check = true;
+                            self.update_error = None;
+                            self.net.check_update();
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("App v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(10.5)
+                                    .color(DIM2),
+                            );
+                        });
+                    });
+                });
+            });
+    }
+
+    fn laptop_apk_update(&self) -> Option<(String, String)> {
+        let base = match &self.status {
+            ConnStatus::Connected(url) => url,
+            _ => return None,
+        };
+        let info = self.info.as_ref()?;
+        let apk = info.apk.as_ref()?;
+        if is_newer_version(env!("CARGO_PKG_VERSION"), &info.version) {
+            Some((
+                info.version.trim_start_matches(['v', 'V']).to_string(),
+                desktop_apk_url(base, &apk.url),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let gh_update = self
+            .update_check
+            .as_ref()
+            .filter(|c| c.update_available)
+            .cloned();
+        let laptop_update = self.laptop_apk_update();
+        let has_notice = self.update_downloading
+            || self.update_error.is_some()
+            || (!self.update_dismissed && (gh_update.is_some() || laptop_update.is_some()));
+
+        if !has_notice {
+            return;
+        }
+
+        let target_ver = gh_update
+            .as_ref()
+            .map(|c| c.latest_version.clone())
+            .or_else(|| laptop_update.as_ref().map(|(v, _)| v.clone()));
+
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, AMBER_CHIP_BORDER))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.update_downloading
+                            && ui.add(small_button("Dismiss")).clicked()
+                        {
+                            self.update_dismissed = true;
+                            self.update_error = None;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let headline = if self.update_downloading {
+                                "DOWNLOADING APP UPDATE".to_string()
+                            } else if let Some(ver) = &target_ver {
+                                format!("UPDATE AVAILABLE: v{ver}")
+                            } else {
+                                "APP UPDATE".to_string()
+                            };
+                            ui.add(
+                                Label::new(RichText::new(headline).size(11.0).strong().color(AMBER))
+                                    .truncate(),
+                            );
+                        });
+                    });
+                });
+
+                if self.update_downloading {
+                    let (done, total) = self.update_progress;
+                    ui.add_space(6.0);
+                    let ratio = if total > 0 {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (bar, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 8.0),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(bar, CornerRadius::same(4), INPUT_BG);
+                    if ratio > 0.0 {
+                        let mut fill = bar;
+                        fill.set_width((bar.width() * ratio).max(4.0));
+                        painter.rect_filled(fill, CornerRadius::same(4), AMBER);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format_progress_label(done, total))
+                            .size(11.0)
+                            .color(DIM),
+                    );
+                } else {
+                    if let Some(err) = &self.update_error {
+                        ui.add_space(4.0);
+                        ui.add(Label::new(RichText::new(err).size(11.0).color(RED_SOFT)).wrap());
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(check) = &gh_update {
+                            if let Some(apk_url) = &check.android_url {
+                                if ui
+                                    .add(primary_button(&format!("Install v{}", check.latest_version)))
+                                    .clicked()
+                                {
+                                    self.update_downloading = true;
+                                    self.update_progress = (0, check.android_bytes);
+                                    self.update_error = None;
+                                    self.net.install_update(apk_url.clone());
+                                }
+                            }
+                            if ui.add(secondary_button("Release Notes")).clicked() {
+                                if let Err(err) = open_url(&check.html_url) {
+                                    self.toast = Some((err, Instant::now()));
+                                }
+                            }
+                        }
+                        if let Some((ver, local_url)) = &laptop_update {
+                            if ui
+                                .add(secondary_button(&format!("Install from Laptop (v{ver})")))
+                                .clicked()
+                            {
+                                self.update_downloading = true;
+                                self.update_progress = (0, 0);
+                                self.update_error = None;
+                                self.net.install_update(local_url.clone());
+                            }
                         }
                     });
                 }
@@ -1055,6 +1292,15 @@ impl eframe::App for MixerApp {
                     .show(ui, |ui| {
                         self.top_bar(ui);
                         ui.add_space(10.0);
+                        self.update_banner(ui);
+                        if self.update_downloading
+                            || self.update_error.is_some()
+                            || (!self.update_dismissed
+                                && (self.update_check.as_ref().is_some_and(|c| c.update_available)
+                                    || self.laptop_apk_update().is_some()))
+                        {
+                            ui.add_space(10.0);
+                        }
                         self.connection_panel(ui);
                         ui.add_space(10.0);
 

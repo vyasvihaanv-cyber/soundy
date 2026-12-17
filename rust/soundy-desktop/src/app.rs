@@ -18,7 +18,7 @@ use soundy_core::midi_proto::{MidiPacket, MidiStatusSummary};
 use soundy_core::{
     clean_hotkey, clean_name, natural_cmp, now_ms, random_hex, theme, AddressInfo, DesktopState,
     DuckRole, InfoResponse, MixerCommand, MixerPermission, NextSceneState, PairingResponse, Scene,
-    SceneState, Track, TrackConfig, TrackDefaults, TrackEditRequest, TrackState,
+    SceneState, Track, TrackConfig, TrackDefaults, TrackEditRequest, TrackState, UpdateCheck,
 };
 
 use crate::audio::{list_output_devices, Decoded, PlayOptions, SoundEngine};
@@ -225,6 +225,14 @@ pub struct SoundyApp {
     midi_summary: MidiStatusSummary,
     tray: Option<TrayHandle>,
     quitting_from_tray: bool,
+    update_open: bool,
+    update_checking: bool,
+    update_downloading: bool,
+    update_checked_startup: bool,
+    update_sync_apk: bool,
+    update_info: Option<UpdateCheck>,
+    update_error: Option<String>,
+    update_progress: Option<(String, u64, u64)>,
     importing: bool,
     import_queue: VecDeque<(String, ImportSource)>,
     toast: Option<Toast>,
@@ -301,6 +309,14 @@ impl SoundyApp {
             midi_summary: MidiStatusSummary::default(),
             tray: None,
             quitting_from_tray: false,
+            update_open: false,
+            update_checking: false,
+            update_downloading: false,
+            update_checked_startup: false,
+            update_sync_apk: true,
+            update_info: None,
+            update_error: None,
+            update_progress: None,
             importing: false,
             import_queue: VecDeque::new(),
             toast: None,
@@ -541,6 +557,49 @@ impl SoundyApp {
                 }
             }
             NetEvent::Toast(message) => self.show_toast(message, true),
+            NetEvent::UpdateChecked(result) => {
+                self.update_checking = false;
+                match result {
+                    Ok(check) => {
+                        let avail = check.update_available;
+                        let latest = check.latest_version.clone();
+                        self.update_info = Some(check);
+                        self.update_error = None;
+                        if avail && self.update_open {
+                            self.show_toast(format!("Soundy v{latest} is available!"), false);
+                        }
+                    }
+                    Err(err) => {
+                        self.update_error = Some(err.clone());
+                        if self.update_open {
+                            self.show_toast(format!("Update check failed: {err}"), true);
+                        }
+                    }
+                }
+            }
+            NetEvent::UpdateProgress {
+                stage,
+                downloaded,
+                total,
+            } => {
+                self.update_progress = Some((stage, downloaded, total));
+            }
+            NetEvent::UpdateReady(result) => {
+                self.update_downloading = false;
+                self.update_progress = None;
+                match result {
+                    Ok(staged_exe) => {
+                        if let Err(err) = self.apply_self_update_and_relaunch(&staged_exe) {
+                            self.update_error = Some(err.clone());
+                            self.show_toast(format!("Could not install update: {err}"), true);
+                        }
+                    }
+                    Err(err) => {
+                        self.update_error = Some(err.clone());
+                        self.show_toast(format!("Update download failed: {err}"), true);
+                    }
+                }
+            }
             NetEvent::RevealDone(result) => match result {
                 Ok(()) => self.show_toast("Opening library folder", false),
                 Err(err) => self.show_toast(format!("Could not open library folder: {err}"), true),
@@ -1662,6 +1721,55 @@ impl SoundyApp {
         }
     }
 
+    fn open_update_modal(&mut self) {
+        self.update_open = true;
+        if !self.update_checking && !self.update_downloading {
+            self.update_checking = true;
+            self.update_error = None;
+            self.net.check_update();
+        }
+    }
+
+    fn apply_self_update_and_relaunch(&mut self, staged_exe: &PathBuf) -> Result<(), String> {
+        let cur_exe = std::env::current_exe()
+            .map_err(|e| format!("Could not resolve current executable path: {e}"))?;
+        let exe_dir = cur_exe
+            .parent()
+            .ok_or_else(|| "Missing executable directory".to_string())?;
+        let old_exe = exe_dir.join("soundy-desktop.exe.old");
+        let _ = std::fs::remove_file(&old_exe);
+        std::fs::rename(&cur_exe, &old_exe).map_err(|e| {
+            format!("Could not replace running binary (try moving Soundy out of Program Files): {e}")
+        })?;
+        if let Err(err) = std::fs::rename(staged_exe, &cur_exe) {
+            let _ = std::fs::rename(&old_exe, &cur_exe);
+            return Err(format!("Could not activate downloaded executable: {err}"));
+        }
+
+        // Release server sockets, tray icon, and audio/MIDI devices cleanly before relaunching.
+        if self.persist_prefs {
+            self.prefs.master = self.master;
+            self.prefs.save();
+        }
+        self.engine.stop_all(0.02);
+        self.engine.stop_all_cues();
+        if let Some(mut midi) = self.midi.take() {
+            midi.shutdown();
+        }
+        if let Some(mut tray) = self.tray.take() {
+            tray.shutdown();
+        }
+        self.net.shutdown();
+        std::thread::sleep(Duration::from_millis(280));
+
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        std::process::Command::new(&cur_exe)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("Updated binary saved, but relaunch failed: {e}"))?;
+        std::process::exit(0);
+    }
+
     // ---- Update / keyboard / drops -----------------------------------------
 
     fn any_modal_open(&self) -> bool {
@@ -1675,6 +1783,7 @@ impl SoundyApp {
             || self.confirm_delete_track.is_some()
             || self.pair_open
             || self.usb_open
+            || self.update_open
     }
 
     fn hotkey_conflict(&self, candidate: &str, ignore_scene: Option<&str>, ignore_track: Option<&str>) -> Option<String> {
@@ -1871,6 +1980,10 @@ impl SoundyApp {
                     if self.persist_prefs {
                         self.prefs.save();
                     }
+                }
+                if ui.button("Check for Updates...").clicked() {
+                    self.open_update_modal();
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button("Quit completely").clicked() {
@@ -2077,6 +2190,23 @@ impl SoundyApp {
             };
             if ui.add(small_button(audio_label)).clicked() {
                 self.open_audio_settings();
+            }
+
+            if let Some(check) = &self.update_info {
+                if check.update_available {
+                    let upd_btn = Button::new(
+                        RichText::new(format!("Update v{}", check.latest_version))
+                            .size(11.0)
+                            .strong()
+                            .color(GREEN),
+                    )
+                    .fill(GREEN_BG)
+                    .stroke(Stroke::new(1.0, GREEN_BORDER))
+                    .min_size(Vec2::new(0.0, 26.0));
+                    if ui.add(upd_btn).clicked() {
+                        self.update_open = true;
+                    }
+                }
             }
 
             if active_playing > 0 {
@@ -5001,6 +5131,181 @@ impl SoundyApp {
         self.access_modal = Some(state);
     }
 
+    fn update_modal(&mut self, ctx: &egui::Context) {
+        if !self.update_open {
+            return;
+        }
+        let checking = self.update_checking;
+        let downloading = self.update_downloading;
+        let check = self.update_info.clone();
+        let error = self.update_error.clone();
+        let progress = self.update_progress.clone();
+        let mut recheck = false;
+        let mut start_install: Option<(String, Option<String>)> = None;
+        let mut open_web: Option<String> = None;
+        let mut close = false;
+
+        let (modal_w, modal_h) = modal_bounds(ctx, 480.0);
+        let modal = egui::Modal::new(egui::Id::unique("update_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !checking && !downloading,
+                            small_button(if checking { "Checking..." } else { "Check again" }),
+                        )
+                        .clicked()
+                    {
+                        recheck = true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(
+                            RichText::new("Soundy Updates")
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT),
+                        ));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            ui.add(Label::new(
+                RichText::new(format!("Installed version: v{}", env!("CARGO_PKG_VERSION")))
+                    .size(11.5)
+                    .color(DIM),
+            ));
+            ui.add_space(8.0);
+
+            if let Some(err) = &error {
+                ui.add(Label::new(RichText::new(err).size(11.5).color(RED_SOFT)).wrap());
+                ui.add_space(8.0);
+            }
+
+            if downloading {
+                let (stage, downloaded, total) = progress.clone().unwrap_or_else(|| {
+                    ("Downloading update...".to_string(), 0, 0)
+                });
+                let frac = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.add(Label::new(RichText::new(stage).size(12.0).color(AMBER)));
+                ui.add_space(6.0);
+                let label = if total > 0 {
+                    format!(
+                        "{:.1} / {:.1} MB ({:.0}%)",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0),
+                        frac * 100.0
+                    )
+                } else {
+                    format!("{:.1} MB downloaded", downloaded as f64 / (1024.0 * 1024.0))
+                };
+                ui.add(egui::ProgressBar::new(frac).text(label));
+                ui.add_space(10.0);
+            } else if checking && check.is_none() {
+                ui.add(Label::new(
+                    RichText::new("Checking GitHub Releases for the latest version...")
+                        .size(12.0)
+                        .color(DIM),
+                ));
+                ui.add_space(10.0);
+            } else if let Some(info) = &check {
+                if info.update_available {
+                    ui.add(Label::new(
+                        RichText::new(format!("New version available: v{}", info.latest_version))
+                            .size(13.5)
+                            .strong()
+                            .color(GREEN),
+                    ));
+                } else {
+                    ui.add(Label::new(
+                        RichText::new(format!(
+                            "You're up to date (latest: v{}).",
+                            info.latest_version
+                        ))
+                        .size(12.5)
+                        .color(GREEN),
+                    ));
+                }
+                if !info.notes.trim().is_empty() {
+                    ui.add_space(6.0);
+                    ScrollArea::vertical()
+                        .id_salt("update_notes")
+                        .max_height((modal_h - 210.0).clamp(80.0, 220.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(Label::new(RichText::new(info.notes.trim()).size(11.0).color(DIM)).wrap());
+                        });
+                }
+                if info.android_url.is_some() && info.update_available {
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.update_sync_apk,
+                        "Also cache latest soundy-mixer.apk for LAN/USB devices",
+                    );
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(desktop_url) = &info.desktop_url {
+                        let btn_text = if info.update_available {
+                            format!("Install v{} & Restart", info.latest_version)
+                        } else {
+                            format!("Reinstall v{}", info.latest_version)
+                        };
+                        if ui.add(primary_button(&btn_text)).clicked() {
+                            start_install = Some((
+                                desktop_url.clone(),
+                                if self.update_sync_apk {
+                                    info.android_url.clone()
+                                } else {
+                                    None
+                                },
+                            ));
+                        }
+                    }
+                    if ui.add(small_button("Release page")).clicked() {
+                        open_web = Some(info.html_url.clone());
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(small_button("Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            } else {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(small_button("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            }
+        });
+
+        if recheck {
+            self.update_checking = true;
+            self.update_error = None;
+            self.net.check_update();
+        }
+        if let Some((desktop_url, android_url)) = start_install {
+            self.update_downloading = true;
+            self.update_error = None;
+            self.update_progress = Some(("Starting download...".into(), 0, 0));
+            self.net.install_update(desktop_url, android_url);
+        }
+        if let Some(url) = open_web {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if close || (!downloading && modal.should_close()) {
+            self.update_open = false;
+        }
+    }
+
     fn audio_settings_modal(&mut self, ctx: &egui::Context) {
         let Some(mut state) = self.audio_settings.take() else {
             return;
@@ -5281,6 +5586,11 @@ impl eframe::App for SoundyApp {
             self.midi = Some(midi);
             self.midi_rx = Some(midi_rx);
         }
+        if self.persist_prefs && !self.update_checked_startup {
+            self.update_checked_startup = true;
+            self.update_checking = true;
+            self.net.check_update();
+        }
         self.drain_midi();
         while let Some(cmd) = self.tray.as_ref().and_then(|t| t.try_recv()) {
             match cmd {
@@ -5373,6 +5683,7 @@ impl eframe::App for SoundyApp {
         self.audio_settings_modal(&ctx);
         self.access_control_modal(&ctx);
         self.usb_modal(&ctx);
+        self.update_modal(&ctx);
         self.draw_toast(&ctx);
         self.draw_drop_overlay(&ctx);
         self.flush_state();

@@ -8,6 +8,7 @@
 mod app;
 mod midi;
 mod net;
+mod updater;
 
 #[cfg(target_os = "android")]
 use android_logger::Config;

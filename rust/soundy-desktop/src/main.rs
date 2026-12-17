@@ -102,8 +102,24 @@ fn load_window_icon() -> Option<eframe::egui::IconData> {
     })
 }
 
+fn cleanup_stale_updates() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    for suffix in ["soundy-desktop.exe.old", "soundy-desktop.exe.new"] {
+        let p = dir.join(suffix);
+        if p.is_file() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn main() {
     attach_parent_console_for_cli();
+    cleanup_stale_updates();
     let cli = Cli::parse();
     let prefs = if cli.headless {
         Prefs::default()

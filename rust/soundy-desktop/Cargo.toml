@@ -16,7 +16,7 @@ tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "default-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }

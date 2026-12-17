@@ -12,8 +12,10 @@ use serde_json::{json, Value};
 use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
     DesktopState, DiscoveryReply, InfoResponse, LibraryResponse, MixerCommand, TrackConfig,
-    DISCOVERY_APP, DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
+    UpdateCheck, DISCOVERY_APP, DISCOVERY_BASE_PORT, DISCOVERY_SPAN,
 };
+
+use crate::updater::InstallOutcome;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::connect_async;
@@ -36,6 +38,8 @@ pub enum NetCommand {
     Disconnect,
     RefreshLibrary,
     Send(MixerCommand),
+    CheckUpdate,
+    InstallUpdate { url: String },
 }
 
 pub enum NetEvent {
@@ -49,6 +53,9 @@ pub enum NetEvent {
     MidiStatus(MidiStatusSummary),
     PinRequired(bool),
     Toast(String),
+    UpdateChecked(Result<UpdateCheck, String>),
+    UpdateProgress { done: u64, total: u64 },
+    UpdateFinished(Result<InstallOutcome, String>),
 }
 
 #[derive(Clone)]
@@ -77,6 +84,12 @@ impl NetHandle {
     }
     pub fn send(&self, cmd: MixerCommand) {
         let _ = self.tx.send(NetCommand::Send(cmd));
+    }
+    pub fn check_update(&self) {
+        let _ = self.tx.send(NetCommand::CheckUpdate);
+    }
+    pub fn install_update(&self, url: String) {
+        let _ = self.tx.send(NetCommand::InstallUpdate { url });
     }
 }
 
@@ -116,6 +129,7 @@ async fn run(
     let mut current_pin: String = String::new();
     let mut cmd_tx: Option<UnboundedSender<MixerCommand>> = None;
     let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut install_in_flight = false;
     let (inner_tx, mut inner_rx) = unbounded_channel::<NetEvent>();
 
     loop {
@@ -183,6 +197,40 @@ async fn run(
                             let _ = tx.send(command);
                         }
                     }
+                    NetCommand::CheckUpdate => {
+                        let ev_c = ev.clone();
+                        let ctx_c = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let res = crate::updater::check_latest_release();
+                            emit(&ev_c, &ctx_c, NetEvent::UpdateChecked(res));
+                        });
+                    }
+                    NetCommand::InstallUpdate { url } => {
+                        if install_in_flight {
+                            continue;
+                        }
+                        install_in_flight = true;
+                        let ev_c = ev.clone();
+                        let ctx_c = ctx.clone();
+                        let inner = inner_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let mut last_done = 0u64;
+                            let res = crate::updater::download_and_install_apk(
+                                &url,
+                                |done, total| {
+                                    if done != last_done || total == 0 {
+                                        last_done = done;
+                                        emit(
+                                            &ev_c,
+                                            &ctx_c,
+                                            NetEvent::UpdateProgress { done, total },
+                                        );
+                                    }
+                                },
+                            );
+                            let _ = inner.send(NetEvent::UpdateFinished(res));
+                        });
+                    }
                 }
             }
             event = inner_rx.recv() => {
@@ -193,6 +241,10 @@ async fn run(
                         restart_ws(&mut ws_task, &mut cmd_tx, url.clone(), current_pin.clone(), inner_tx.clone());
                         spawn_sync_rest(url.clone(), inner_tx.clone());
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Connecting(url)));
+                    }
+                    NetEvent::UpdateFinished(res) => {
+                        install_in_flight = false;
+                        emit(&ev, &ctx, NetEvent::UpdateFinished(res));
                     }
                     other => emit(&ev, &ctx, other),
                 }

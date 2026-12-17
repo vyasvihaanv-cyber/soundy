@@ -16,9 +16,9 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use soundy_core::{
-    parse_command, AddressInfo, DesktopState, ImportResponse, InfoResponse, LibraryResponse,
-    MixerCommand, MixerPermission, PairingResponse, Scene, Track, TrackConfig, TrackEditRequest,
-    TrackEditResponse,
+    parse_command, parse_github_release, AddressInfo, DesktopState, ImportResponse, InfoResponse,
+    LibraryResponse, MixerCommand, MixerPermission, PairingResponse, Scene, Track, TrackConfig,
+    TrackEditRequest, TrackEditResponse, UpdateCheck, GITHUB_LATEST_API,
 };
 use soundyd::{start_server, ServerConfig, ServerHandle};
 use tokio::sync::{mpsc, Semaphore};
@@ -64,6 +64,8 @@ pub enum NetCommand {
     UsbConnect { serial: String, port: u16 },
     UsbDisconnect { serial: String, port: u16 },
     UsbInstallApk { serial: String, port: u16 },
+    CheckUpdate,
+    InstallUpdate { desktop_url: String, android_url: Option<String> },
     Shutdown,
 }
 
@@ -89,6 +91,13 @@ pub enum NetEvent {
         name: String,
         result: Result<ImportResponse, String>,
     },
+    UpdateChecked(Result<UpdateCheck, String>),
+    UpdateProgress {
+        stage: String,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateReady(Result<PathBuf, String>),
     Decoded {
         track_id: String,
         modified: u64,
@@ -179,6 +188,17 @@ impl NetHandle {
 
     pub fn usb_install_apk(&self, serial: String, port: u16) {
         self.send(NetCommand::UsbInstallApk { serial, port });
+    }
+
+    pub fn check_update(&self) {
+        self.send(NetCommand::CheckUpdate);
+    }
+
+    pub fn install_update(&self, desktop_url: String, android_url: Option<String>) {
+        self.send(NetCommand::InstallUpdate {
+            desktop_url,
+            android_url,
+        });
     }
 
     pub fn shutdown(&self) {
@@ -435,6 +455,11 @@ impl Session {
             NetCommand::UsbConnect { serial, port } => self.spawn_usb_connect(serial, port),
             NetCommand::UsbDisconnect { serial, port } => self.spawn_usb_disconnect(serial, port),
             NetCommand::UsbInstallApk { serial, port } => self.spawn_usb_install(serial, port),
+            NetCommand::CheckUpdate => self.spawn_check_update(),
+            NetCommand::InstallUpdate {
+                desktop_url,
+                android_url,
+            } => self.spawn_install_update(desktop_url, android_url),
             NetCommand::Shutdown => return true,
         }
         false
@@ -522,6 +547,100 @@ impl Session {
             }
             .await;
             let _ = ev.send(NetEvent::ExportDone(result));
+        });
+    }
+
+    fn spawn_check_update(&mut self) {
+        let client = self.client.clone();
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let result = async {
+                let resp = client
+                    .get(GITHUB_LATEST_API)
+                    .header(
+                        reqwest::header::USER_AGENT,
+                        format!("Soundy-Desktop/{}", env!("CARGO_PKG_VERSION")),
+                    )
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                    .send()
+                    .await
+                    .map_err(|e| format!("Network check failed: {e}"))?;
+                let status = resp.status();
+                let text = resp.text().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(format!("GitHub API returned HTTP {status}"));
+                }
+                parse_github_release(env!("CARGO_PKG_VERSION"), &text)
+                    .map_err(|e| e.message())
+            }
+            .await;
+            let _ = ev.send(NetEvent::UpdateChecked(result));
+        });
+    }
+
+    fn spawn_install_update(&mut self, desktop_url: String, android_url: Option<String>) {
+        let client = self.client.clone();
+        let ev = self.ev.clone();
+        self.tasks.spawn(async move {
+            let result = async {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("Could not locate executable: {e}"))?;
+                let exe_dir = exe
+                    .parent()
+                    .ok_or_else(|| "Could not determine application folder".to_string())?;
+                let stage_exe = exe_dir.join("soundy-desktop.exe.new");
+
+                download_with_progress(
+                    &client,
+                    &desktop_url,
+                    &stage_exe,
+                    "Downloading desktop update...",
+                    &ev,
+                )
+                .await?;
+
+                // Sanity-check PE header before touching the live binary.
+                let head = tokio::fs::read(&stage_exe)
+                    .await
+                    .map_err(|e| format!("Reading staged update: {e}"))?;
+                if head.len() < 262_144 || !head.starts_with(b"MZ") {
+                    let _ = tokio::fs::remove_file(&stage_exe).await;
+                    return Err("Downloaded file is not a valid Windows executable".into());
+                }
+
+                // Optionally cache latest phone APK alongside executable or AppData for LAN/USB pairing.
+                if let Some(apk_url) = android_url {
+                    let apk_dest = exe_dir.join("soundy-mixer.apk");
+                    let apk_tmp = exe_dir.join("soundy-mixer.apk.tmp");
+                    if download_with_progress(
+                        &client,
+                        &apk_url,
+                        &apk_tmp,
+                        "Caching Android APK for LAN/USB...",
+                        &ev,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        if tokio::fs::rename(&apk_tmp, &apk_dest).await.is_err() {
+                            if let Ok(appdata) = std::env::var("APPDATA") {
+                                let fallback_dir = PathBuf::from(appdata).join("Soundy");
+                                let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                                let _ = tokio::fs::rename(
+                                    &apk_tmp,
+                                    fallback_dir.join("soundy-mixer.apk"),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let _ = tokio::fs::remove_file(&apk_tmp).await;
+                }
+
+                Ok(stage_exe)
+            }
+            .await;
+            let _ = ev.send(NetEvent::UpdateReady(result));
         });
     }
 
@@ -941,6 +1060,50 @@ async fn ws_loop(
             }
         }
     }
+}
+
+async fn download_with_progress(
+    client: &Client,
+    url: &str,
+    dest: &PathBuf,
+    stage: &str,
+    ev: &Sender<NetEvent>,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut resp = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("Soundy-Desktop/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Download returned HTTP {status}"));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+    let mut downloaded: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Stream error: {e}"))? {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Write error: {e}"))?;
+        downloaded += chunk.len() as u64;
+        let _ = ev.send(NetEvent::UpdateProgress {
+            stage: stage.to_string(),
+            downloaded,
+            total,
+        });
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Flush error: {e}"))?;
+    Ok(())
 }
 
 async fn get_json<T: DeserializeOwned>(client: &Client, url: &str) -> Result<T, String> {

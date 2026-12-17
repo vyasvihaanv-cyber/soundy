@@ -83,8 +83,20 @@ fn resolve_apk(configured: Option<PathBuf>) -> Option<PathBuf> {
     }
     let local = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(APK_NAME)));
-    local.filter(|path| path.is_file())
+        .and_then(|exe| exe.parent().map(|dir| dir.join(APK_NAME)))
+        .filter(|path| path.is_file());
+    if local.is_some() {
+        return local;
+    }
+    if cfg!(target_os = "windows") {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let p = PathBuf::from(appdata).join("Soundy").join(APK_NAME);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 fn apk_info(state: &AppState) -> Option<soundy_core::ApkInfo> {

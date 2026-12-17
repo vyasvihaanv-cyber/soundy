@@ -14,6 +14,7 @@ pub mod scenes;
 pub mod theme;
 pub mod track;
 pub mod track_config;
+pub mod updater;
 
 pub use discovery::{
     address_for, all_lan_addresses, all_lan_addresses_classified, build_reply,
@@ -31,6 +32,10 @@ pub use theme::format_time_secs;
 pub use track::{is_audio_path, natural_cmp, track_id};
 pub use track_config::{
     build_target_rel, clean_hotkey, DuckRole, TrackConfig, TrackConfigStore, TrackDefaults,
+};
+pub use updater::{
+    is_newer_version, parse_github_release, parse_semver, UpdateCheck, ANDROID_ASSET_NAME,
+    DESKTOP_ASSET_NAME, GITHUB_LATEST_API, GITHUB_RELEASES_WEB,
 };
 
 use std::fmt;
