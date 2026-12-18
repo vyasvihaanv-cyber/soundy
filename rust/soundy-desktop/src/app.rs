@@ -18,19 +18,22 @@ use soundy_core::bt_proto::BtStatusSummary;
 use soundy_core::midi_proto::{MidiPacket, MidiStatusSummary};
 use soundy_core::{
     clean_hotkey, clean_name, natural_cmp, now_ms, random_hex, theme, AddressInfo, DesktopState,
-    DuckRole, InfoResponse, LibraryResponse, MixerCommand, MixerPermission, NextSceneState,
-    PadCategory, PairingResponse, Scene, SceneState, ScriptCue, ThemeConfig, ThemePalette,
-    ThemePreset, Track, TrackConfig, TrackDefaults, TrackEditRequest, TrackState, UpdateCheck,
+    DuckRole, EqSettings, InfoResponse, LibraryResponse, MixerCommand, MixerPermission,
+    NextSceneState, PadCategory, PairingResponse, Scene, SceneState, ScriptCue, ThemeConfig,
+    ThemePalette, ThemePreset, Track, TrackBookmark, TrackConfig, TrackDefaults,
+    TrackEditRequest, TrackState, UpdateCheck,
 };
 
-use crate::audio::{list_output_devices, Decoded, PlayOptions, SoundEngine};
+use crate::audio::{
+    list_output_devices, suggested_normalize_db, Decoded, MasterDsp, PlayOptions, SoundEngine,
+};
 use crate::bt::{BtEvent, BtHandle, BtSyncSnapshot};
 use crate::midi::{MidiEvent, MidiHandle};
 use crate::net::{spawn_net, ImportSource, NetConfig, NetEvent, NetHandle};
 use crate::pdf_view::PdfViewerState;
 use crate::prefs::{
-    AnimationStyle, MidiBinding, MidiSourceKind, MidiTarget, Prefs, SavedVoice, SessionSnapshot,
-    ShortcutMap, ShowProfile,
+    AnimationStyle, GestureAction, GestureMap, MidiBinding, MidiSourceKind, MidiTarget,
+    PadDensity, PreShowCheckItem, Prefs, SavedVoice, SessionSnapshot, ShortcutMap, ShowProfile,
 };
 use crate::tray::{TrayCommand, TrayHandle};
 use crate::usb::UsbSnapshot;
@@ -310,6 +313,7 @@ struct SceneEditor {
     scene_id: Option<String>,
     name: String,
     hotkey: String,
+    note: String,
     listening_hotkey: bool,
     filter: String,
     selected: HashSet<String>,
@@ -344,8 +348,25 @@ struct EditSoundModal {
     listening_hotkey: bool,
     category: PadCategory,
     color: Option<[u8; 3]>,
+    eq: EqSettings,
+    normalize_db: Option<f32>,
+    note: String,
+    bookmarks: Vec<TrackBookmark>,
+    new_bm_label: String,
+    new_bm_time: String,
     scenes_checked: HashSet<String>,
     focus: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SoundCheckEntry {
+    track_id: String,
+    name: String,
+    peak_dbfs: f32,
+    rms_dbfs: f32,
+    suggested_db: f32,
+    current_norm_db: Option<f32>,
+    status: &'static str,
 }
 
 struct AccessModal {
@@ -437,6 +458,8 @@ enum LiveAction {
     FadeOut(u64, f32),
     Stop(u64),
     EditTrack(String),
+    ToggleQuickEq(u64),
+    AddBookmark(String, f32),
 }
 
 pub struct SoundyApp {
@@ -523,13 +546,19 @@ pub struct SoundyApp {
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_devices: Vec<String>,
+    sound_check_open: bool,
+    sound_check_entries: Vec<SoundCheckEntry>,
+    sound_check_new_item: String,
+    quick_eq_iid: Option<u64>,
     hovered_pad_id: Option<String>,
     frame_hovered_pad: Option<String>,
     scene_swipe_pull: f32,
+    horiz_swipe_pull: f32,
     scene_swipe_last_scroll: Option<Instant>,
     scene_swipe_cooldown: Option<Instant>,
     scroll_zone_at_top: bool,
     scroll_zone_at_bottom: bool,
+    pads_area_hovered: bool,
     importing: bool,
     import_queue: VecDeque<(String, ImportSource)>,
     toast: Option<Toast>,
@@ -557,6 +586,11 @@ impl SoundyApp {
             prefs.main_device.clone(),
             prefs.cue_device.clone(),
         );
+        engine.set_master_dsp(MasterDsp {
+            eq: prefs.master_dsp.eq,
+            limiter_enabled: prefs.master_dsp.limiter_enabled,
+            limiter_ceiling_db: prefs.master_dsp.limiter_ceiling_db,
+        });
         let (scene_id, had_saved_scene) = match prefs.saved_scene() {
             Some(selection) => (selection, true),
             None => (None, false),
@@ -649,13 +683,19 @@ impl SoundyApp {
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_devices: Vec::new(),
+            sound_check_open: false,
+            sound_check_entries: Vec::new(),
+            sound_check_new_item: String::new(),
+            quick_eq_iid: None,
             hovered_pad_id: None,
             frame_hovered_pad: None,
             scene_swipe_pull: 0.0,
+            horiz_swipe_pull: 0.0,
             scene_swipe_last_scroll: None,
             scene_swipe_cooldown: None,
             scroll_zone_at_top: false,
             scroll_zone_at_bottom: false,
+            pads_area_hovered: false,
             importing: false,
             import_queue: VecDeque::new(),
             toast: None,
@@ -1600,6 +1640,7 @@ impl SoundyApp {
                 name: candidate.clone(),
                 tracks: scene.tracks.clone(),
                 hotkey: None,
+                note: scene.note.clone(),
             },
         );
         self.save_scenes(next, Some(Some(id)));
@@ -1653,6 +1694,7 @@ impl SoundyApp {
                 scene_id: Some(scene.id.clone()),
                 name: scene.name.clone(),
                 hotkey: scene.hotkey.clone().unwrap_or_default(),
+                note: scene.note.clone(),
                 listening_hotkey: false,
                 filter: String::new(),
                 selected: scene.tracks.iter().cloned().collect(),
@@ -1663,6 +1705,7 @@ impl SoundyApp {
                 scene_id: None,
                 name: String::new(),
                 hotkey: String::new(),
+                note: String::new(),
                 listening_hotkey: false,
                 filter: String::new(),
                 selected: HashSet::new(),
@@ -1722,6 +1765,7 @@ impl SoundyApp {
             }
         }
         let cleaned_hotkey = clean_hotkey(&editor.hotkey);
+        let cleaned_note: String = editor.note.trim().chars().take(400).collect();
         let is_edit = editor.scene_id.is_some();
         if let Some(scene_id) = editor.scene_id {
             let mut next = self.scenes.clone();
@@ -1729,6 +1773,7 @@ impl SoundyApp {
                 scene.name = cleaned.clone();
                 scene.tracks = tracks;
                 scene.hotkey = cleaned_hotkey;
+                scene.note = cleaned_note;
             }
             self.save_scenes(next, Some(Some(scene_id)));
         } else {
@@ -1739,6 +1784,7 @@ impl SoundyApp {
                 name: cleaned.clone(),
                 tracks,
                 hotkey: cleaned_hotkey,
+                note: cleaned_note,
             });
             self.save_scenes(next, Some(Some(id)));
         }
@@ -1786,6 +1832,7 @@ impl SoundyApp {
                 },
                 tracks,
                 hotkey: None,
+                note: String::new(),
             })
             .collect();
         let first = scenes.first().map(|scene| scene.id.clone());
@@ -1990,9 +2037,80 @@ impl SoundyApp {
             listening_hotkey: listen_hotkey,
             category: defaults.category,
             color: defaults.color,
+            eq: defaults.eq,
+            normalize_db: defaults.normalize_db,
+            note: defaults.note,
+            bookmarks: defaults.bookmarks,
+            new_bm_label: String::new(),
+            new_bm_time: String::new(),
             scenes_checked,
             focus: !listen_hotkey,
         });
+    }
+
+    fn refresh_sound_check_scan(&mut self) {
+        let mut entries = Vec::with_capacity(self.library.len());
+        for track in self.ordered_library() {
+            let current_norm_db = self
+                .track_config
+                .settings
+                .get(&track.id)
+                .and_then(|s| s.normalize_db);
+            match self.decoded.get(&track.id) {
+                Some(DecodedSlot::Ready { decoded, .. }) => {
+                    let peak_dbfs = decoded.peak_dbfs;
+                    let rms_dbfs = decoded.rms_dbfs;
+                    let suggested = suggested_normalize_db(rms_dbfs, peak_dbfs);
+                    let eff_peak = peak_dbfs + current_norm_db.unwrap_or(0.0);
+                    let eff_rms = rms_dbfs + current_norm_db.unwrap_or(0.0);
+                    let status = if eff_peak >= -0.3 {
+                        "HOT"
+                    } else if eff_rms < -26.0 {
+                        "QUIET"
+                    } else {
+                        "OK"
+                    };
+                    entries.push(SoundCheckEntry {
+                        track_id: track.id.clone(),
+                        name: track.name.clone(),
+                        peak_dbfs,
+                        rms_dbfs,
+                        suggested_db: suggested,
+                        current_norm_db,
+                        status,
+                    });
+                }
+                Some(DecodedSlot::Error { .. }) => {
+                    entries.push(SoundCheckEntry {
+                        track_id: track.id.clone(),
+                        name: track.name.clone(),
+                        peak_dbfs: -72.0,
+                        rms_dbfs: -72.0,
+                        suggested_db: 0.0,
+                        current_norm_db,
+                        status: "ERR",
+                    });
+                }
+                _ => {
+                    entries.push(SoundCheckEntry {
+                        track_id: track.id.clone(),
+                        name: track.name.clone(),
+                        peak_dbfs: -72.0,
+                        rms_dbfs: -72.0,
+                        suggested_db: 0.0,
+                        current_norm_db,
+                        status: "WAIT",
+                    });
+                }
+            }
+        }
+        self.sound_check_entries = entries;
+    }
+
+    fn open_sound_check(&mut self) {
+        self.refresh_sound_check_scan();
+        self.integrity_issues = self.scan_library_integrity();
+        self.sound_check_open = true;
     }
 
     fn switch_show_profile(&mut self, profile: &ShowProfile) {
@@ -2257,6 +2375,8 @@ impl SoundyApp {
                 delay_secs: defaults.delay_secs,
                 duck_role: defaults.duck_role,
                 duck_depth: defaults.duck_depth,
+                eq: defaults.eq,
+                normalize_db: defaults.normalize_db,
             },
         );
         self.request_state();
@@ -2574,6 +2694,7 @@ impl SoundyApp {
             || self.midi_guide_open
             || self.themes_open
             || self.settings_open
+            || self.sound_check_open
             || self.restore_session.is_some()
     }
 
@@ -2754,22 +2875,96 @@ impl SoundyApp {
         }
     }
 
+    fn execute_gesture_action(&mut self, action: GestureAction) {
+        match action {
+            GestureAction::None => {}
+            GestureAction::NextScene => self.next_scene(),
+            GestureAction::PrevScene => self.previous_scene(),
+            GestureAction::CrossfadeNext => self.crossfade_next(None),
+            GestureAction::Panic => self.panic(),
+            GestureAction::StopAll => self.stop_all_sounds(),
+            GestureAction::ToggleLiveLock => self.toggle_live_lock(),
+            GestureAction::ZoomInGrid => {
+                self.prefs.pad_grid.card_scale = (self.prefs.pad_grid.card_scale + 0.1).clamp(0.75, 1.5);
+                if self.persist_prefs {
+                    self.prefs.save();
+                }
+            }
+            GestureAction::ZoomOutGrid => {
+                self.prefs.pad_grid.card_scale = (self.prefs.pad_grid.card_scale - 0.1).clamp(0.75, 1.5);
+                if self.persist_prefs {
+                    self.prefs.save();
+                }
+            }
+        }
+    }
+
     fn handle_scene_scroll_gesture(&mut self, ctx: &egui::Context) {
-        if !self.prefs.scroll_scene_swipe || self.any_modal_open() || self.scenes.is_empty() {
+        if self.any_modal_open() {
             self.scene_swipe_pull = 0.0;
+            self.horiz_swipe_pull = 0.0;
             return;
         }
-        let threshold = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
+        // Trackpad pinch-to-zoom over Pad Grid
+        if self.prefs.gestures.pinch_zoom_grid && self.pads_area_hovered {
+            let z = ctx.input(|i| i.zoom_delta());
+            if (z - 1.0).abs() > 0.015 {
+                self.prefs.pad_grid.card_scale = (self.prefs.pad_grid.card_scale * z).clamp(0.75, 1.5);
+                self.prefs_dirty = true;
+            }
+        }
+
         let cooldown_ms = u64::from(self.prefs.scroll_swipe_cooldown_ms.clamp(150, 1500));
         let reset_ms = u64::from(self.prefs.scroll_swipe_reset_ms.clamp(100, 800));
         if let Some(until) = self.scene_swipe_cooldown {
             if Instant::now() < until {
                 self.scene_swipe_pull = 0.0;
+                self.horiz_swipe_pull = 0.0;
                 return;
             }
             self.scene_swipe_cooldown = None;
         }
-        let delta_y = ctx.input(|i| i.smooth_scroll_delta.y);
+
+        let delta = ctx.input(|i| i.smooth_scroll_delta);
+        // Horizontal 2-finger trackpad swipe (only when pointer is not dragging a horizontal slider)
+        let using_pointer = ctx.input(|i| i.pointer.any_down());
+        if !using_pointer && delta.x.abs() > 0.5 && delta.x.abs() > delta.y.abs() * 0.9 {
+            let thresh_x = self.prefs.gestures.horiz_swipe_threshold.clamp(60.0, 400.0);
+            if (delta.x < 0.0 && self.prefs.gestures.swipe_left != GestureAction::None)
+                || (delta.x > 0.0 && self.prefs.gestures.swipe_right != GestureAction::None)
+            {
+                if (delta.x < 0.0 && self.horiz_swipe_pull < 0.0)
+                    || (delta.x > 0.0 && self.horiz_swipe_pull > 0.0)
+                {
+                    self.horiz_swipe_pull = 0.0;
+                }
+                // delta.x < 0 = swipe left (negative), delta.x > 0 = swipe right (positive)
+                self.horiz_swipe_pull += delta.x;
+                self.scene_swipe_last_scroll = Some(Instant::now());
+                if self.horiz_swipe_pull <= -thresh_x {
+                    let act = self.prefs.gestures.swipe_left;
+                    self.horiz_swipe_pull = 0.0;
+                    self.scene_swipe_last_scroll = None;
+                    self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(cooldown_ms));
+                    self.execute_gesture_action(act);
+                    return;
+                } else if self.horiz_swipe_pull >= thresh_x {
+                    let act = self.prefs.gestures.swipe_right;
+                    self.horiz_swipe_pull = 0.0;
+                    self.scene_swipe_last_scroll = None;
+                    self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(cooldown_ms));
+                    self.execute_gesture_action(act);
+                    return;
+                }
+            }
+        }
+
+        if !self.prefs.scroll_scene_swipe || self.scenes.is_empty() {
+            self.scene_swipe_pull = 0.0;
+            return;
+        }
+        let threshold = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
+        let delta_y = delta.y;
         if delta_y.abs() > 0.25 {
             // In egui smooth_scroll_delta.y < 0 means scrolling down; > 0 means scrolling up.
             if delta_y < 0.0 && self.scroll_zone_at_bottom {
@@ -2790,8 +2985,14 @@ impl SoundyApp {
         } else if let Some(last) = self.scene_swipe_last_scroll {
             if last.elapsed() > Duration::from_millis(reset_ms) {
                 self.scene_swipe_pull *= 0.65;
+                self.horiz_swipe_pull *= 0.65;
                 if self.scene_swipe_pull.abs() < 4.0 {
                     self.scene_swipe_pull = 0.0;
+                }
+                if self.horiz_swipe_pull.abs() < 4.0 {
+                    self.horiz_swipe_pull = 0.0;
+                }
+                if self.scene_swipe_pull == 0.0 && self.horiz_swipe_pull == 0.0 {
                     self.scene_swipe_last_scroll = None;
                 }
             }
@@ -2801,64 +3002,87 @@ impl SoundyApp {
             self.scene_swipe_pull = 0.0;
             self.scene_swipe_last_scroll = None;
             self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(cooldown_ms));
-            if self.prefs.scroll_swipe_invert {
-                self.previous_scene();
+            let act = if self.prefs.scroll_swipe_invert {
+                self.prefs.gestures.overscroll_up
             } else {
-                self.next_scene();
-            }
+                self.prefs.gestures.overscroll_down
+            };
+            self.execute_gesture_action(act);
         } else if self.scene_swipe_pull <= -threshold {
             self.scene_swipe_pull = 0.0;
             self.scene_swipe_last_scroll = None;
             self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(cooldown_ms));
-            if self.prefs.scroll_swipe_invert {
-                self.next_scene();
+            let act = if self.prefs.scroll_swipe_invert {
+                self.prefs.gestures.overscroll_down
             } else {
-                self.previous_scene();
-            }
+                self.prefs.gestures.overscroll_up
+            };
+            self.execute_gesture_action(act);
         }
     }
 
     fn draw_scene_swipe_overlay(&self, ctx: &egui::Context) {
-        let threshold = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
-        let pull = self.scene_swipe_pull;
-        let active = self.prefs.scroll_scene_swipe && pull.abs() >= 14.0 && !self.scenes.is_empty();
+        let horiz_thresh = self.prefs.gestures.horiz_swipe_threshold.clamp(60.0, 400.0);
+        let vert_thresh = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
+        let use_horiz = self.horiz_swipe_pull.abs() >= 14.0 && self.horiz_swipe_pull.abs() > self.scene_swipe_pull.abs();
+        let active = if use_horiz {
+            true
+        } else {
+            self.prefs.scroll_scene_swipe && self.scene_swipe_pull.abs() >= 14.0 && !self.scenes.is_empty()
+        };
         let alpha = anim_t_ch(ctx, egui::Id::unique("scene_swipe_vis"), AnimChannel::Overlay, active, 0.12);
         if alpha <= 0.01 {
             return;
         }
-        let pulling_down = pull >= 0.0;
-        let go_next = if self.prefs.scroll_swipe_invert { !pulling_down } else { pulling_down };
-        let raw_progress = if active {
-            (pull.abs() / threshold).clamp(0.0, 1.0)
-        } else {
+        let raw_progress = if !active {
             0.0
+        } else if use_horiz {
+            (self.horiz_swipe_pull.abs() / horiz_thresh).clamp(0.0, 1.0)
+        } else {
+            (self.scene_swipe_pull.abs() / vert_thresh).clamp(0.0, 1.0)
         };
         let progress = anim_f_ch(ctx, egui::Id::unique("scene_swipe_prog"), AnimChannel::Overlay, raw_progress, 0.08);
         let pct = (progress * 100.0).round() as i32;
-        let label = if go_next {
-            match self.next_scene_target() {
-                Some(idx) => format!(
-                    "{} Keep scrolling for Next Scene: {} ({pct}%)",
-                    if pulling_down { "v" } else { "^" },
-                    self.scenes[idx].name
-                ),
-                None => format!("End of scenes ({pct}%)"),
-            }
+        let (label, align, offset) = if use_horiz {
+            let act = if self.horiz_swipe_pull < 0.0 {
+                self.prefs.gestures.swipe_left
+            } else {
+                self.prefs.gestures.swipe_right
+            };
+            let arrow = if self.horiz_swipe_pull < 0.0 { "<<" } else { ">>" };
+            (
+                format!("{arrow} Swipe: {} ({pct}%)", act.label()),
+                Align2::CENTER_CENTER,
+                Vec2::new(0.0, 0.0),
+            )
         } else {
-            match self.previous_scene_target() {
-                Some(idx) => format!(
-                    "{} Keep scrolling for Prev Scene: {} ({pct}%)",
-                    if pulling_down { "v" } else { "^" },
-                    self.scenes[idx].name
-                ),
-                None => format!("First scene ({pct}%)"),
+            let pulling_down = self.scene_swipe_pull >= 0.0;
+            let go_next = if self.prefs.scroll_swipe_invert { !pulling_down } else { pulling_down };
+            let txt = if go_next {
+                match self.next_scene_target() {
+                    Some(idx) => format!(
+                        "{} Keep scrolling for Next Scene: {} ({pct}%)",
+                        if pulling_down { "v" } else { "^" },
+                        self.scenes[idx].name
+                    ),
+                    None => format!("End of scenes ({pct}%)"),
+                }
+            } else {
+                match self.previous_scene_target() {
+                    Some(idx) => format!(
+                        "{} Keep scrolling for Prev Scene: {} ({pct}%)",
+                        if pulling_down { "v" } else { "^" },
+                        self.scenes[idx].name
+                    ),
+                    None => format!("First scene ({pct}%)"),
+                }
+            };
+            let lift = 10.0 * anim_intensity(AnimChannel::Overlay).min(1.5);
+            if pulling_down {
+                (txt, Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0 + (1.0 - alpha) * lift))
+            } else {
+                (txt, Align2::CENTER_TOP, Vec2::new(0.0, 128.0 - (1.0 - alpha) * lift))
             }
-        };
-        let lift = 10.0 * anim_intensity(AnimChannel::Overlay).min(1.5);
-        let (align, offset) = if pulling_down {
-            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0 + (1.0 - alpha) * lift))
-        } else {
-            (Align2::CENTER_TOP, Vec2::new(0.0, 128.0 - (1.0 - alpha) * lift))
         };
         egui::Area::new(egui::Id::unique("scene_swipe_overlay"))
             .order(egui::Order::Foreground)
@@ -3326,6 +3550,9 @@ impl SoundyApp {
             }
             if ui.add(small_button("Diagnostics")).clicked() {
                 self.open_diagnostics();
+            }
+            if ui.add(small_button("Sound Check")).clicked() {
+                self.open_sound_check();
             }
             if ui.add(small_button("Themes")).clicked() {
                 self.themes_open = true;
@@ -4078,6 +4305,48 @@ impl SoundyApp {
                         if edit_resp.clicked() {
                             edit_clicked = true;
                         }
+                        let cols_txt = if self.prefs.pad_grid.columns == 0 {
+                            "Auto".to_string()
+                        } else {
+                            self.prefs.pad_grid.columns.to_string()
+                        };
+                        let grid_lbl = format!("Grid: {}·{}", self.prefs.pad_grid.density.label(), cols_txt);
+                        ui.menu_button(grid_lbl, |ui| {
+                            ui.label(RichText::new("Pad Density").size(10.5).strong().color(pal().dim));
+                            for d in PadDensity::ALL {
+                                if ui.selectable_label(self.prefs.pad_grid.density == d, d.label()).clicked() {
+                                    self.prefs.pad_grid.density = d;
+                                    self.prefs_dirty = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Columns").size(10.5).strong().color(pal().dim));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(self.prefs.pad_grid.columns == 0, "Auto").clicked() {
+                                    self.prefs.pad_grid.columns = 0;
+                                    self.prefs_dirty = true;
+                                }
+                                for c in 2u8..=8 {
+                                    if ui.selectable_label(self.prefs.pad_grid.columns == c, c.to_string()).clicked() {
+                                        self.prefs.pad_grid.columns = c;
+                                        self.prefs_dirty = true;
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Card width").size(10.5).color(pal().dim));
+                                if ui
+                                    .add(Slider::new(&mut self.prefs.pad_grid.card_scale, 0.75..=1.5).suffix("x").fixed_decimals(2))
+                                    .changed()
+                                {
+                                    self.prefs_dirty = true;
+                                }
+                            });
+                            if ui.checkbox(&mut self.prefs.pad_grid.show_tags, "Show badges & notes").changed() {
+                                self.prefs_dirty = true;
+                            }
+                        });
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let w = (ui.available_width() - 4.0).max(60.0);
                             ui.add(
@@ -4088,6 +4357,27 @@ impl SoundyApp {
                         });
                     });
                 });
+                if let Some(scene) = &active_scene {
+                    if !scene.note.trim().is_empty() {
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(pal().amber_chip_bg)
+                            .stroke(Stroke::new(1.0, pal().amber_chip_border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!("Note: {}", scene.note.trim()))
+                                            .size(10.5)
+                                            .color(pal().amber),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                }
                 ui.add_space(8.0);
 
                 if self.library.is_empty() {
@@ -4259,15 +4549,24 @@ impl SoundyApp {
                         let scroll_h = ui.available_height().max(60.0);
                         let mut pad_reorder: Option<(usize, usize)> = None;
                         let mut frame_hover: Option<String> = None;
+                        let grid_density = self.prefs.pad_grid.density;
+                        let fixed_cols = self.prefs.pad_grid.columns;
+                        let card_scale = self.prefs.pad_grid.card_scale.clamp(0.75, 1.5);
+                        let show_pad_tags = self.prefs.pad_grid.show_tags;
+                        let pad_h = grid_density.pad_height();
                         let pads_scroll_out = ScrollArea::vertical()
                             .id_salt("pads_scroll")
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let available = (ui.available_width() - 8.0).max(110.0);
-                                let min_pad = 162.0;
-                                let cols = (((available + gap) / (min_pad + gap)).floor() as usize).max(1);
-                                let pad_w = ((available - gap * (cols as f32 - 1.0)) / cols as f32).max(100.0);
+                                let min_pad = (162.0 * card_scale).clamp(112.0, 260.0);
+                                let cols = if fixed_cols > 0 {
+                                    usize::from(fixed_cols).clamp(1, 8)
+                                } else {
+                                    (((available + gap) / (min_pad + gap)).floor() as usize).max(1)
+                                };
+                                let pad_w = ((available - gap * (cols as f32 - 1.0)) / cols as f32).max(96.0);
                                 Grid::new("pads_grid")
                                     .num_columns(cols)
                                     .spacing(Vec2::new(gap, gap))
@@ -4277,6 +4576,8 @@ impl SoundyApp {
                                                 ui,
                                                 pad,
                                                 pad_w,
+                                                pad_h,
+                                                show_pad_tags,
                                                 if can_reorder { Some(index) } else { None },
                                                 &hover_keys,
                                             );
@@ -4533,6 +4834,9 @@ impl SoundyApp {
                                     });
                             });
                         self.record_scroll_bounds(ui, &pads_scroll_out);
+                        if ui.rect_contains_pointer(pads_scroll_out.inner_rect) {
+                            self.pads_area_hovered = true;
+                        }
                         if frame_hover.is_some() {
                             self.frame_hovered_pad = frame_hover;
                         }
@@ -4803,6 +5107,19 @@ impl SoundyApp {
                                                 );
                                             }
                                             if row.duration > 0.0 {
+                                                if let Some(cfg) = self.track_config.settings.get(&row.track_id) {
+                                                    for bm in &cfg.bookmarks {
+                                                        let bm_x = bar_rect.left()
+                                                            + bar_rect.width() * (bm.time_secs / row.duration).clamp(0.0, 1.0);
+                                                        painter.line_segment(
+                                                            [
+                                                                egui::pos2(bm_x, bar_rect.top()),
+                                                                egui::pos2(bm_x, bar_rect.bottom()),
+                                                            ],
+                                                            Stroke::new(1.5, GREEN),
+                                                        );
+                                                    }
+                                                }
                                                 let knob_x = bar_rect.left() + bar_rect.width() * ratio;
                                                 painter.line_segment(
                                                     [
@@ -4820,6 +5137,51 @@ impl SoundyApp {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
+                                                    let track_eq_on = self
+                                                        .track_config
+                                                        .settings
+                                                        .get(&row.track_id)
+                                                        .map(|c| !c.eq.is_flat())
+                                                        .unwrap_or(false);
+                                                    let eq_open = self.quick_eq_iid == Some(row.iid);
+                                                    let eq_btn = Button::new(
+                                                        RichText::new("EQ")
+                                                            .size(9.0)
+                                                            .strong()
+                                                            .color(if track_eq_on || eq_open {
+                                                                pal().amber
+                                                            } else {
+                                                                pal().dim
+                                                            }),
+                                                    )
+                                                    .fill(if track_eq_on || eq_open {
+                                                        pal().amber_chip_bg
+                                                    } else {
+                                                        pal().btn_bg
+                                                    })
+                                                    .stroke(Stroke::new(1.0, pal().line2))
+                                                    .min_size(Vec2::new(28.0, 18.0));
+                                                    if ui.add(eq_btn).on_hover_text("Toggle live 3-Band EQ").clicked() {
+                                                        actions.push(LiveAction::ToggleQuickEq(row.iid));
+                                                    }
+                                                    if row.duration > 0.0 {
+                                                        let bm_btn = Button::new(
+                                                            RichText::new("+ BM").size(9.0).color(pal().dim),
+                                                        )
+                                                        .fill(pal().btn_bg)
+                                                        .stroke(Stroke::new(1.0, pal().line2))
+                                                        .min_size(Vec2::new(34.0, 18.0));
+                                                        if ui
+                                                            .add(bm_btn)
+                                                            .on_hover_text("Drop timestamp bookmark here")
+                                                            .clicked()
+                                                        {
+                                                            actions.push(LiveAction::AddBookmark(
+                                                                row.track_id.clone(),
+                                                                row.pos,
+                                                            ));
+                                                        }
+                                                    }
                                                     ui.add(Label::new(
                                                         RichText::new(if row.looping {
                                                             "LOOP"
@@ -4847,6 +5209,82 @@ impl SoundyApp {
                                                 },
                                             );
                                         });
+                                        if let Some(cfg) = self.track_config.settings.get(&row.track_id) {
+                                            if !cfg.note.trim().is_empty() {
+                                                ui.label(
+                                                    RichText::new(format!("Note: {}", cfg.note.trim()))
+                                                        .size(9.5)
+                                                        .color(pal().dim),
+                                                );
+                                            }
+                                            if !cfg.bookmarks.is_empty() && row.duration > 0.0 {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for bm in &cfg.bookmarks {
+                                                        let lbl = format!("{} {}", fmt_time(bm.time_secs), bm.label);
+                                                        if ui
+                                                            .add(
+                                                                Button::new(RichText::new(lbl).size(9.0).color(GREEN))
+                                                                    .fill(GREEN_BG)
+                                                                    .stroke(Stroke::new(1.0, GREEN_BORDER))
+                                                                    .min_size(Vec2::new(0.0, 18.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(LiveAction::Seek(row.iid, bm.time_secs));
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        if self.quick_eq_iid == Some(row.iid) {
+                                            let prev_eq = self
+                                                .track_config
+                                                .settings
+                                                .get(&row.track_id)
+                                                .map(|c| c.eq)
+                                                .unwrap_or_default();
+                                            let prev_norm = self
+                                                .track_config
+                                                .settings
+                                                .get(&row.track_id)
+                                                .and_then(|c| c.normalize_db);
+                                            let mut eq = prev_eq;
+                                            Frame::new()
+                                                .fill(pal().input_bg)
+                                                .stroke(Stroke::new(1.0, pal().line))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::same(6))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.checkbox(&mut eq.enabled, "3-Band EQ");
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if ui.add(small_button("Flat")).clicked() {
+                                                                eq = EqSettings {
+                                                                    enabled: eq.enabled,
+                                                                    low_db: 0.0,
+                                                                    mid_db: 0.0,
+                                                                    high_db: 0.0,
+                                                                };
+                                                            }
+                                                        });
+                                                    });
+                                                    ui.add(Slider::new(&mut eq.low_db, -12.0..=12.0).text("Low").suffix(" dB").fixed_decimals(1));
+                                                    ui.add(Slider::new(&mut eq.mid_db, -12.0..=12.0).text("Mid").suffix(" dB").fixed_decimals(1));
+                                                    ui.add(Slider::new(&mut eq.high_db, -12.0..=12.0).text("High").suffix(" dB").fixed_decimals(1));
+                                                });
+                                            if eq != prev_eq {
+                                                self.engine.set_track_dsp(&row.track_id, eq, prev_norm);
+                                                let entry = self.track_config.settings.entry(row.track_id.clone()).or_default();
+                                                entry.eq = eq;
+                                                self.net.edit_track(
+                                                    row.track_id.clone(),
+                                                    TrackEditRequest {
+                                                        eq: Some(eq),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
+                                        }
                                         ui.add_space(5.0);
                                         let mut gain = row.gain.clamp(0.0, theme::TRACK_GAIN_MAX);
                                         ui.horizontal(|ui| {
@@ -5052,6 +5490,28 @@ impl SoundyApp {
                                         self.open_edit_sound(&track);
                                     }
                                 }
+                                LiveAction::ToggleQuickEq(iid) => {
+                                    self.quick_eq_iid = if self.quick_eq_iid == Some(iid) {
+                                        None
+                                    } else {
+                                        Some(iid)
+                                    };
+                                }
+                                LiveAction::AddBookmark(track_id, at_secs) => {
+                                    let entry = self.track_config.settings.entry(track_id.clone()).or_default();
+                                    let label = format!("Cue {}", entry.bookmarks.len() + 1);
+                                    entry.bookmarks.push(TrackBookmark { time_secs: at_secs, label });
+                                    entry.bookmarks.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                    let next_bm = entry.bookmarks.clone();
+                                    self.net.edit_track(
+                                        track_id,
+                                        TrackEditRequest {
+                                            bookmarks: Some(next_bm),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    self.show_toast(format!("Bookmarked @ {}", fmt_time(at_secs)), false);
+                                }
                             }
                         }
                     }
@@ -5117,6 +5577,16 @@ impl SoundyApp {
                 &mut editor.hotkey,
                 &mut editor.listening_hotkey,
                 scene_hk_conflict.as_deref(),
+            );
+            ui.add_space(6.0);
+            ui.add(Label::new(
+                RichText::new("Rehearsal / Director note").size(10.5).color(pal().dim),
+            ));
+            ui.add(
+                TextEdit::singleline(&mut editor.note)
+                    .hint_text("e.g. Cue lights on blackout, fade after line...")
+                    .char_limit(400)
+                    .desired_width(f32::INFINITY),
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -5727,6 +6197,120 @@ impl SoundyApp {
                         }
                     });
 
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut state.eq.enabled, "Enable 3-Band EQ");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(small_button("Reset EQ")).clicked() {
+                                state.eq = EqSettings {
+                                    enabled: state.eq.enabled,
+                                    low_db: 0.0,
+                                    mid_db: 0.0,
+                                    high_db: 0.0,
+                                };
+                            }
+                        });
+                    });
+                    ui.add_enabled_ui(state.eq.enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Low (120Hz)").size(10.5).color(pal().dim));
+                            ui.add(Slider::new(&mut state.eq.low_db, -12.0..=12.0).suffix(" dB").fixed_decimals(1));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mid (1kHz)").size(10.5).color(pal().dim));
+                            ui.add(Slider::new(&mut state.eq.mid_db, -12.0..=12.0).suffix(" dB").fixed_decimals(1));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("High (6.5k)").size(10.5).color(pal().dim));
+                            ui.add(Slider::new(&mut state.eq.high_db, -12.0..=12.0).suffix(" dB").fixed_decimals(1));
+                        });
+                    });
+
+                    if let Some(DecodedSlot::Ready { decoded, .. }) = self.decoded.get(&state.track_id) {
+                        let suggested = suggested_normalize_db(decoded.rms_dbfs, decoded.peak_dbfs);
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Peak: {:.1} dBFS  |  RMS: {:.1} dBFS",
+                                    decoded.peak_dbfs, decoded.rms_dbfs
+                                ))
+                                .size(10.5)
+                                .color(pal().dim),
+                            );
+                            if ui.add(small_button(&format!("Auto-Normalize ({:+.1} dB)", suggested))).clicked() {
+                                state.normalize_db = Some(suggested);
+                            }
+                            if state.normalize_db.is_some() && ui.add(small_button("Clear Normalize")).clicked() {
+                                state.normalize_db = None;
+                            }
+                        });
+                    }
+                    if let Some(mut norm) = state.normalize_db {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Normalize trim").size(10.5).color(pal().dim));
+                            if ui.add(Slider::new(&mut norm, -18.0..=12.0).suffix(" dB").fixed_decimals(1)).changed() {
+                                state.normalize_db = Some(norm);
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Rehearsal Note").size(10.5).color(pal().dim));
+                    ui.add(
+                        TextEdit::singleline(&mut state.note)
+                            .hint_text("Cues, director notes, stage timings...")
+                            .char_limit(400)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Timestamp Bookmarks").size(10.5).color(pal().dim));
+                    let mut remove_bm: Option<usize> = None;
+                    for (idx, bm) in state.bookmarks.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(fmt_time(bm.time_secs)).monospace().size(10.5).color(GREEN));
+                            ui.label(RichText::new(&bm.label).size(11.0).color(pal().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_button("Remove")).clicked() {
+                                    remove_bm = Some(idx);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(idx) = remove_bm {
+                        state.bookmarks.remove(idx);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut state.new_bm_time)
+                                .hint_text("sec (e.g. 42.5)")
+                                .desired_width(92.0),
+                        );
+                        ui.add(
+                            TextEdit::singleline(&mut state.new_bm_label)
+                                .hint_text("Label (e.g. Verse 2)")
+                                .desired_width((ui.available_width() - 70.0).max(90.0)),
+                        );
+                        if ui.add(small_button("+ Add")).clicked() {
+                            if let Ok(sec) = state.new_bm_time.trim().parse::<f32>() {
+                                if sec.is_finite() && sec >= 0.0 {
+                                    let lbl = state.new_bm_label.trim().to_string();
+                                    state.bookmarks.push(TrackBookmark {
+                                        time_secs: sec,
+                                        label: if lbl.is_empty() { "Cue".to_string() } else { lbl },
+                                    });
+                                    state.bookmarks.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                                    state.new_bm_time.clear();
+                                    state.new_bm_label.clear();
+                                }
+                            }
+                        }
+                    });
+
                     if !scenes_snapshot.is_empty() {
                         ui.add_space(8.0);
                         ui.add(Label::new(
@@ -5787,6 +6371,7 @@ impl SoundyApp {
                 return;
             }
             self.pending_track_scenes = Some((state.track_id.clone(), state.scenes_checked));
+            self.engine.set_track_dsp(&state.track_id, state.eq, state.normalize_db);
             self.net.edit_track(
                 state.track_id,
                 TrackEditRequest {
@@ -5803,6 +6388,11 @@ impl SoundyApp {
                     category: Some(state.category),
                     color: state.color,
                     clear_color: state.color.is_none(),
+                    eq: Some(state.eq),
+                    normalize_db: state.normalize_db,
+                    clear_normalize: state.normalize_db.is_none(),
+                    note: Some(state.note.trim().to_string()),
+                    bookmarks: Some(state.bookmarks),
                 },
             );
             return;
@@ -8649,6 +9239,295 @@ impl SoundyApp {
         }
     }
 
+    fn sound_check_modal(&mut self, ctx: &egui::Context) {
+        if !self.sound_check_open {
+            return;
+        }
+        let mut close = false;
+        let mut save_prefs = false;
+        let mut rescan = false;
+        let mut apply_batch: Vec<(String, Option<f32>)> = Vec::new();
+        let mut open_edit_id: Option<String> = None;
+
+        let hot_count = self.sound_check_entries.iter().filter(|e| e.status == "HOT").count();
+        let quiet_count = self.sound_check_entries.iter().filter(|e| e.status == "QUIET").count();
+        let ok_count = self.sound_check_entries.iter().filter(|e| e.status == "OK").count();
+        let issue_count = self.integrity_issues.len();
+
+        let (modal_w, modal_h) = modal_bounds(ctx, 740.0);
+        let modal = egui::Modal::new(egui::Id::unique("pre_show_sound_check_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Pre-Show Sound Check")
+                        .size(16.5)
+                        .strong()
+                        .color(pal().amber),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} tracks · {} OK · {} Hot · {} Quiet",
+                        self.sound_check_entries.len(),
+                        ok_count,
+                        hot_count,
+                        quiet_count
+                    ))
+                    .size(11.0)
+                    .color(pal().dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Done")).clicked() {
+                        close = true;
+                    }
+                    if ui.add(small_button("Re-scan")).clicked() {
+                        rescan = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            ScrollArea::vertical()
+                .id_salt("sound_check_body_scroll")
+                .max_height((modal_h - 90.0).max(220.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("1. Output & Monitoring Check").size(12.0).strong().color(pal().text));
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal().panel2)
+                        .stroke(Stroke::new(1.0, pal().line))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            let main_name = self.engine.main_device().unwrap_or("System Default Main").to_string();
+                            let cue_name = self.engine.cue_device().unwrap_or("Not Configured (same as Main)").to_string();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("Main: {main_name}")).size(11.0).color(pal().text));
+                                if ui.add(small_button("Test Main Chime")).clicked() {
+                                    if self.engine.play_test_chime(false) {
+                                        self.show_toast("Played Main test chime", false);
+                                    } else {
+                                        self.show_toast("Main audio device unavailable", true);
+                                    }
+                                }
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(format!("Cue (PFL): {cue_name}")).size(11.0).color(pal().dim));
+                                if ui.add(small_button("Test Cue Chime")).clicked() {
+                                    if self.engine.play_test_chime(true) {
+                                        self.show_toast("Played Cue (PFL) test chime", false);
+                                    } else {
+                                        self.show_toast("Cue device not set or unavailable", true);
+                                    }
+                                }
+                            });
+                        });
+
+                    if issue_count > 0 {
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(RED_BG)
+                            .stroke(Stroke::new(1.0, RED_BORDER))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("Integrity Warnings ({issue_count})"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(RED_SOFT),
+                                );
+                                for issue in self.integrity_issues.iter().take(5) {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• [{}] {}: {}",
+                                            issue.severity, issue.title, issue.detail
+                                        ))
+                                        .size(10.5)
+                                        .color(pal().text),
+                                    );
+                                }
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("2. Automated Loudness Scan (-16 dBFS / -1 dBFS Peak Target)").size(12.0).strong().color(pal().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(small_button("Clear All Normalize")).clicked() {
+                                for entry in &self.sound_check_entries {
+                                    if entry.current_norm_db.is_some() {
+                                        apply_batch.push((entry.track_id.clone(), None));
+                                    }
+                                }
+                            }
+                            if ui.add(primary_button("Auto-Level Flagged")).clicked() {
+                                for entry in &self.sound_check_entries {
+                                    if (entry.status == "HOT" || entry.status == "QUIET")
+                                        && entry.current_norm_db.is_none()
+                                        && entry.suggested_db.abs() > 0.2
+                                    {
+                                        apply_batch.push((entry.track_id.clone(), Some(entry.suggested_db)));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal().panel2)
+                        .stroke(Stroke::new(1.0, pal().line))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            if self.sound_check_entries.is_empty() {
+                                ui.label(RichText::new("No tracks loaded yet.").size(11.0).color(pal().dim2));
+                            } else {
+                                for entry in &self.sound_check_entries {
+                                    ui.horizontal(|ui| {
+                                        let badge_col = match entry.status {
+                                            "HOT" => RED_SOFT,
+                                            "QUIET" => pal().amber,
+                                            "OK" => GREEN,
+                                            _ => pal().dim2,
+                                        };
+                                        ui.label(RichText::new(format!("[{}]", entry.status)).size(10.0).strong().color(badge_col));
+                                        ui.add(
+                                            Label::new(RichText::new(&entry.name).size(11.5).color(pal().text))
+                                                .truncate(),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.add(small_button("Edit")).clicked() {
+                                                open_edit_id = Some(entry.track_id.clone());
+                                            }
+                                            if let Some(norm) = entry.current_norm_db {
+                                                if ui.add(small_button("Clear")).clicked() {
+                                                    apply_batch.push((entry.track_id.clone(), None));
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("Norm {:+.1} dB", norm))
+                                                        .size(10.5)
+                                                        .color(pal().amber),
+                                                );
+                                            } else if entry.status != "UNSCANNED" && entry.suggested_db.abs() > 0.2 {
+                                                if ui
+                                                    .add(small_button(&format!("Apply {:+.1} dB", entry.suggested_db)))
+                                                    .clicked()
+                                                {
+                                                    apply_batch.push((entry.track_id.clone(), Some(entry.suggested_db)));
+                                                }
+                                            }
+                                            let stats = if entry.status == "UNSCANNED" {
+                                                "decoding...".to_string()
+                                            } else {
+                                                format!("Peak {:.1}  RMS {:.1} dBFS", entry.peak_dbfs, entry.rms_dbfs)
+                                            };
+                                            ui.label(RichText::new(stats).size(10.0).color(pal().dim));
+                                        });
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("3. Pre-Show Checklist").size(12.0).strong().color(pal().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(small_button("Reset Checks")).clicked() {
+                                for item in &mut self.prefs.pre_show_checklist {
+                                    item.checked = false;
+                                }
+                                save_prefs = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal().panel2)
+                        .stroke(Stroke::new(1.0, pal().line))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            let mut remove_idx = None;
+                            for (idx, item) in self.prefs.pre_show_checklist.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut item.checked, &item.label).changed() {
+                                        save_prefs = true;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(small_button("×")).clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                            }
+                            if let Some(idx) = remove_idx {
+                                self.prefs.pre_show_checklist.remove(idx);
+                                save_prefs = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 90.0).max(140.0);
+                                let resp = ui.add(
+                                    TextEdit::singleline(&mut self.sound_check_new_item)
+                                        .hint_text("Add custom pre-show check item...")
+                                        .char_limit(120)
+                                        .desired_width(w),
+                                );
+                                let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (ui.add(small_button("+ Add")).clicked() || submitted)
+                                    && !self.sound_check_new_item.trim().is_empty()
+                                {
+                                    self.prefs.pre_show_checklist.push(PreShowCheckItem {
+                                        label: self.sound_check_new_item.trim().to_string(),
+                                        checked: false,
+                                    });
+                                    self.sound_check_new_item.clear();
+                                    save_prefs = true;
+                                }
+                            });
+                        });
+                });
+        });
+
+        if !apply_batch.is_empty() {
+            let count = apply_batch.len();
+            for (tid, norm) in apply_batch {
+                let mut defaults = self.track_config.settings.get(&tid).cloned().unwrap_or_default();
+                defaults.normalize_db = norm;
+                let eq = defaults.eq;
+                self.track_config.settings.insert(tid.clone(), defaults);
+                self.engine.set_track_dsp(&tid, eq, norm);
+                self.net.edit_track(
+                    tid,
+                    TrackEditRequest {
+                        normalize_db: norm,
+                        clear_normalize: norm.is_none(),
+                        ..Default::default()
+                    },
+                );
+            }
+            self.refresh_sound_check_scan();
+            self.show_toast(format!("Updated normalization on {count} track(s)"), false);
+        }
+        if save_prefs && self.persist_prefs {
+            self.prefs.save();
+        }
+        if rescan {
+            self.refresh_sound_check_scan();
+            self.integrity_issues = self.scan_library_integrity();
+        }
+        if let Some(tid) = open_edit_id {
+            self.sound_check_open = false;
+            if let Some(track) = self.track_index.get(&tid).cloned() {
+                self.open_edit_sound(&track);
+            }
+        } else if close || modal.should_close() {
+            self.sound_check_open = false;
+        }
+    }
+
     fn settings_modal(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -8858,6 +9737,63 @@ impl SoundyApp {
                         });
 
                         ui.add_space(10.0);
+                        ui.label(RichText::new("Trackpad Horizontal Swipe & Gestures").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                if ui
+                                    .checkbox(
+                                        &mut self.prefs.gestures.pinch_zoom_grid,
+                                        "Allow Ctrl + Pinch / Ctrl + Scroll over pads to zoom pad scale",
+                                    )
+                                    .changed()
+                                {
+                                    save_prefs = true;
+                                }
+                                ui.add_space(4.0);
+                                let mut gesture_combo = |ui: &mut Ui, id: &str, label: &str, target: &mut GestureAction| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(label).size(11.0).color(pal().dim));
+                                        egui::ComboBox::from_id_salt(id)
+                                            .selected_text(target.label())
+                                            .show_ui(ui, |ui| {
+                                                for act in GestureAction::ALL {
+                                                    if ui.selectable_value(target, act, act.label()).changed() {
+                                                        save_prefs = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                };
+                                gesture_combo(ui, "gest_swipe_left", "Two-finger swipe left:", &mut self.prefs.gestures.swipe_left);
+                                gesture_combo(ui, "gest_swipe_right", "Two-finger swipe right:", &mut self.prefs.gestures.swipe_right);
+                                gesture_combo(ui, "gest_over_down", "Overscroll bottom:", &mut self.prefs.gestures.overscroll_down);
+                                gesture_combo(ui, "gest_over_up", "Overscroll top:", &mut self.prefs.gestures.overscroll_up);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Horizontal swipe distance").size(11.0).color(pal().dim));
+                                    if ui
+                                        .add(
+                                            Slider::new(&mut self.prefs.gestures.horiz_swipe_threshold, 60.0..=400.0)
+                                                .suffix(" px")
+                                                .fixed_decimals(0),
+                                        )
+                                        .changed()
+                                    {
+                                        save_prefs = true;
+                                    }
+                                    if ui.add(small_button("Reset Gestures")).clicked() {
+                                        self.prefs.gestures = GestureMap::default();
+                                        save_prefs = true;
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
                         ui.label(RichText::new("Updates").size(12.0).strong().color(pal().text));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -8997,6 +9933,91 @@ impl SoundyApp {
                                 save_prefs = true;
                             }
                         });
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Master 3-Band EQ & Soft Limiter").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                let mut dsp_changed = false;
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut self.prefs.master_dsp.eq.enabled, "Enable Master EQ").changed() {
+                                        dsp_changed = true;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(small_button("Flatten EQ")).clicked() {
+                                            self.prefs.master_dsp.eq = EqSettings::default();
+                                            dsp_changed = true;
+                                        }
+                                    });
+                                });
+                                ui.add_enabled_ui(self.prefs.master_dsp.eq.enabled, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Low (~120Hz)").size(11.0).color(pal().dim));
+                                        if ui
+                                            .add(Slider::new(&mut self.prefs.master_dsp.eq.low_db, -12.0..=12.0).suffix(" dB").fixed_decimals(1))
+                                            .changed()
+                                        {
+                                            dsp_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Mid (~1kHz)  ").size(11.0).color(pal().dim));
+                                        if ui
+                                            .add(Slider::new(&mut self.prefs.master_dsp.eq.mid_db, -12.0..=12.0).suffix(" dB").fixed_decimals(1))
+                                            .changed()
+                                        {
+                                            dsp_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("High (~6.5kHz)").size(11.0).color(pal().dim));
+                                        if ui
+                                            .add(Slider::new(&mut self.prefs.master_dsp.eq.high_db, -12.0..=12.0).suffix(" dB").fixed_decimals(1))
+                                            .changed()
+                                        {
+                                            dsp_changed = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.prefs.master_dsp.limiter_enabled,
+                                        "Master Soft-Knee Limiter (prevent digital clipping)",
+                                    )
+                                    .changed()
+                                {
+                                    dsp_changed = true;
+                                }
+                                ui.add_enabled_ui(self.prefs.master_dsp.limiter_enabled, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Limiter ceiling").size(11.0).color(pal().dim));
+                                        if ui
+                                            .add(
+                                                Slider::new(&mut self.prefs.master_dsp.limiter_ceiling_db, -6.0..=-0.1)
+                                                    .suffix(" dBFS")
+                                                    .fixed_decimals(1),
+                                            )
+                                            .changed()
+                                        {
+                                            dsp_changed = true;
+                                        }
+                                    });
+                                });
+                                if dsp_changed {
+                                    self.engine.set_master_dsp(MasterDsp {
+                                        eq: self.prefs.master_dsp.eq,
+                                        limiter_enabled: self.prefs.master_dsp.limiter_enabled,
+                                        limiter_ceiling_db: self.prefs.master_dsp.limiter_ceiling_db,
+                                    });
+                                    save_prefs = true;
+                                }
+                            });
                     }
                     SettingsTab::Appearance => {
                         if self.render_theme_studio_controls(ui) {
@@ -9013,6 +10034,66 @@ impl SoundyApp {
                             save_prefs = true;
                             request_state = true;
                         }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Pad Grid Layout").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Density").size(11.0).color(pal().dim));
+                                    for density in PadDensity::ALL {
+                                        if ui
+                                            .selectable_value(&mut self.prefs.pad_grid.density, density, density.label())
+                                            .changed()
+                                        {
+                                            save_prefs = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Columns").size(11.0).color(pal().dim));
+                                    if ui
+                                        .selectable_value(&mut self.prefs.pad_grid.columns, 0, "Auto")
+                                        .changed()
+                                    {
+                                        save_prefs = true;
+                                    }
+                                    for cols in 2u8..=8 {
+                                        if ui
+                                            .selectable_value(&mut self.prefs.pad_grid.columns, cols, cols.to_string())
+                                            .changed()
+                                        {
+                                            save_prefs = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Card scale").size(11.0).color(pal().dim));
+                                    if ui
+                                        .add(
+                                            Slider::new(&mut self.prefs.pad_grid.card_scale, 0.75..=1.5)
+                                                .suffix("x")
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        save_prefs = true;
+                                    }
+                                });
+                                if ui
+                                    .checkbox(
+                                        &mut self.prefs.pad_grid.show_tags,
+                                        "Show EQ, Normalize, Note, Bookmark & Category tags on pad footers",
+                                    )
+                                    .changed()
+                                {
+                                    save_prefs = true;
+                                }
+                            });
                     }
                     SettingsTab::Shortcuts => {
                         ui.horizontal(|ui| {
@@ -9410,6 +10491,7 @@ impl eframe::App for SoundyApp {
         self.frame_hovered_pad = None;
         self.scroll_zone_at_top = false;
         self.scroll_zone_at_bottom = false;
+        self.pads_area_hovered = false;
 
         let before = self.engine.active_count();
         self.engine.tick();
@@ -9549,6 +10631,7 @@ impl eframe::App for SoundyApp {
         self.update_modal(&ctx);
         self.diagnostics_modal(&ctx);
         self.themes_modal(&ctx);
+        self.sound_check_modal(&ctx);
         self.settings_modal(&ctx);
         self.cue_editor_modal(&ctx);
         self.shortcuts_modal(&ctx);
@@ -9817,15 +10900,20 @@ fn pad_cell(
     ui: &mut Ui,
     pad: &PadView,
     width: f32,
+    height: f32,
+    show_tags: bool,
     drag_index: Option<usize>,
     hover_keys: &HoverKeyLabels<'_>,
 ) -> PadCellResult {
+    let height = height.max(60.0);
+    let compact = height < 74.0;
+    let expanded = height >= 96.0;
     let sense = if drag_index.is_some() {
         Sense::click_and_drag()
     } else {
         Sense::click()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 84.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     let mut dropped_from = None;
     if let Some(idx) = drag_index {
         response.dnd_set_drag_payload(PadDrag(idx));
@@ -9889,11 +10977,13 @@ fn pad_cell(
         PadStatus::Error => pal().dim2,
         _ => pal().text,
     };
+    let top_pad = if compact { 6.0 } else { 8.0 };
+    let foot_reserve = if compact { 24.0 } else { 28.0 };
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(egui::Rect::from_min_max(
-                rect.min + Vec2::new(10.0, 8.0),
-                egui::pos2((rect.right() - name_right_reserve).max(rect.left() + 40.0), rect.bottom() - 28.0),
+                rect.min + Vec2::new(10.0, top_pad),
+                egui::pos2((rect.right() - name_right_reserve).max(rect.left() + 40.0), rect.bottom() - foot_reserve),
             ))
             .layout(Layout::top_down(Align::LEFT)),
     );
@@ -9901,24 +10991,32 @@ fn pad_cell(
     child.add(
         Label::new(
             RichText::new(&pad.track.name)
-                .size(12.5)
+                .size(if compact {
+                    12.0
+                } else if expanded {
+                    13.5
+                } else {
+                    12.5
+                })
                 .strong()
                 .color(name_color),
         )
         .truncate(),
     );
-    child.add(
-        Label::new(
-            RichText::new(if pad.track.folder.is_empty() {
-                "Library"
-            } else {
-                pad.track.folder.as_str()
-            })
-            .size(9.5)
-            .color(pal().dim2),
-        )
-        .truncate(),
-    );
+    if !compact {
+        child.add(
+            Label::new(
+                RichText::new(if pad.track.folder.is_empty() {
+                    "Library"
+                } else {
+                    pad.track.folder.as_str()
+                })
+                .size(9.5)
+                .color(pal().dim2),
+            )
+            .truncate(),
+        );
+    }
     if let Some(hk) = hk_text {
         let hk_clip = egui::Rect::from_min_max(
             egui::pos2(rect.right() - 52.0, rect.top() + 2.0),
@@ -9937,9 +11035,11 @@ fn pad_cell(
     let strip_t = hover_t;
     if hovered && !matches!(pad.status, PadStatus::Error) {
         let strip_offset_y = (1.0 - strip_t) * 4.0 * glow_intensity.min(1.5);
+        let strip_top = rect.bottom() - if compact { 24.0 } else { 27.0 } + strip_offset_y;
+        let strip_bot = rect.bottom() - if compact { 4.0 } else { 5.0 } + strip_offset_y;
         let strip_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 8.0, rect.bottom() - 27.0 + strip_offset_y),
-            egui::pos2(rect.right() - 8.0, rect.bottom() - 5.0 + strip_offset_y),
+            egui::pos2(rect.left() + 8.0, strip_top),
+            egui::pos2(rect.right() - 8.0, strip_bot),
         );
         let btn_gap = 3.0;
         let btn_w = ((strip_rect.width() - btn_gap * 3.0) / 4.0).max(24.0);
@@ -10042,9 +11142,25 @@ fn pad_cell(
                     if (pad.defaults.gain - 1.0).abs() > 0.02 {
                         label.push_str(&format!("  {}%", (pad.defaults.gain * 100.0).round() as i32));
                     }
-                    let cat_tag = pad.defaults.category.short_tag();
-                    if !cat_tag.is_empty() {
-                        label.push_str(&format!("  [{cat_tag}]"));
+                    if show_tags {
+                        if pad.defaults.eq.enabled {
+                            label.push_str("  EQ");
+                        }
+                        if let Some(norm) = pad.defaults.normalize_db {
+                            if norm.abs() > 0.1 {
+                                label.push_str(&format!("  N{:+.1}", norm));
+                            }
+                        }
+                        if !pad.defaults.note.trim().is_empty() {
+                            label.push_str("  NOTE");
+                        }
+                        if !pad.defaults.bookmarks.is_empty() {
+                            label.push_str(&format!("  BM{}", pad.defaults.bookmarks.len()));
+                        }
+                        let cat_tag = pad.defaults.category.short_tag();
+                        if !cat_tag.is_empty() {
+                            label.push_str(&format!("  [{cat_tag}]"));
+                        }
                     }
                     (label, pal().dim)
                 }

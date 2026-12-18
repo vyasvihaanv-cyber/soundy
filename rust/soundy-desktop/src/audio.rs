@@ -8,7 +8,7 @@
 
 use std::io::Cursor;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use rodio::buffer::SamplesBuffer;
 use rodio::source::SeekError;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-use soundy_core::DuckRole;
+use soundy_core::{DuckRole, EqSettings};
 
 /// A decoded library sound. `SamplesBuffer` holds its samples behind an `Arc`,
 /// so cloning it per playback voice is cheap.
@@ -26,6 +26,8 @@ pub struct Decoded {
     pub duration: f32,
     pub peaks: Arc<[f32]>,
     pub max_peak: f32,
+    pub peak_dbfs: f32,
+    pub rms_dbfs: f32,
 }
 
 impl Decoded {
@@ -40,15 +42,21 @@ impl Decoded {
     }
 }
 
-fn compute_waveform_peaks(samples: &[f32], channels: usize, buckets: usize) -> (Arc<[f32]>, f32) {
+fn compute_waveform_peaks(samples: &[f32], channels: usize, buckets: usize) -> (Arc<[f32]>, f32, f32, f32) {
     let ch = channels.max(1);
     let total_frames = samples.len() / ch;
     let bucket_count = buckets.max(8);
     if total_frames == 0 {
-        return (Arc::from(vec![0.0; bucket_count]), 0.0);
+        return (Arc::from(vec![0.0; bucket_count]), 0.0, -72.0, -72.0);
     }
     let mut out = vec![0.0f32; bucket_count];
     let mut global_max = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let f = f64::from(s);
+        sum_sq += f * f;
+    }
+    let rms = (sum_sq / (samples.len().max(1) as f64)).sqrt() as f32;
     for (b_idx, slot) in out.iter_mut().enumerate() {
         let start_frame = (b_idx * total_frames) / bucket_count;
         let end_frame = (((b_idx + 1) * total_frames) / bucket_count).max(start_frame + 1).min(total_frames);
@@ -74,7 +82,33 @@ fn compute_waveform_peaks(samples: &[f32], channels: usize, buckets: usize) -> (
             *slot = (*slot / global_max).clamp(0.0, 1.0);
         }
     }
-    (Arc::from(out), global_max)
+    let peak_dbfs = if global_max > 1e-6 {
+        20.0 * global_max.log10()
+    } else {
+        -72.0
+    };
+    let rms_dbfs = if rms > 1e-6 {
+        20.0 * rms.log10()
+    } else {
+        -72.0
+    };
+    (Arc::from(out), global_max, peak_dbfs, rms_dbfs)
+}
+
+pub fn db_to_linear(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 1.0;
+    }
+    10.0f32.powf(db / 20.0)
+}
+
+/// Computes a safe non-destructive normalization trim in dB targeting ~`-14 dBFS`
+/// RMS without allowing peaks to exceed `-1.0 dBFS`.
+pub fn suggested_normalize_db(rms_dbfs: f32, peak_dbfs: f32) -> f32 {
+    let target_rms = -14.0f32;
+    let delta = target_rms - rms_dbfs;
+    let headroom_cap = -1.0 - peak_dbfs;
+    delta.min(headroom_cap).clamp(-18.0, 12.0)
 }
 
 /// Decodes compressed or PCM audio bytes into an in-memory buffer.
@@ -91,7 +125,8 @@ where
     if samples.is_empty() {
         return Err("decode failed: no audio samples".to_string());
     }
-    let (peaks, max_peak) = compute_waveform_peaks(&samples, channels.get() as usize, 96);
+    let (peaks, max_peak, peak_dbfs, rms_dbfs) =
+        compute_waveform_peaks(&samples, channels.get() as usize, 96);
     let frames = samples.len() as f32 / channels.get() as f32;
     let duration = duration_hint.unwrap_or(frames / sample_rate.get() as f32);
     let buffer = SamplesBuffer::new(channels, sample_rate, samples);
@@ -100,6 +135,8 @@ where
         duration,
         peaks,
         max_peak,
+        peak_dbfs,
+        rms_dbfs,
     })
 }
 
@@ -179,32 +216,381 @@ pub fn build_test_chime() -> Decoded {
         samples.push(v);
         samples.push(v);
     }
-    let (peaks, max_peak) = compute_waveform_peaks(&samples, 2, 96);
+    let (peaks, max_peak, peak_dbfs, rms_dbfs) = compute_waveform_peaks(&samples, 2, 96);
     let buffer = SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(sample_rate).unwrap(), samples);
     Decoded {
         buffer,
         duration: 0.42,
         peaks,
         max_peak,
+        peak_dbfs,
+        rms_dbfs,
     }
 }
 
-/// Lock-free peak-metering wrapper around any `rodio::Source`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MasterDsp {
+    pub eq: EqSettings,
+    pub limiter_enabled: bool,
+    pub limiter_ceiling_db: f32,
+}
+
+impl Default for MasterDsp {
+    fn default() -> Self {
+        Self {
+            eq: EqSettings::default(),
+            limiter_enabled: true,
+            limiter_ceiling_db: -0.5,
+        }
+    }
+}
+
+const MAX_DSP_CHANNELS: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadCoeffs {
+    const IDENTITY: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    fn low_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate <= 100.0 {
+            return Self::IDENTITY;
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * (freq / sample_rate).clamp(0.001, 0.45);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * 0.5 * std::f32::consts::SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a_plus_1 = a + 1.0;
+        let a_minus_1 = a - 1.0;
+
+        let b0 = a * (a_plus_1 - a_minus_1 * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * (a_minus_1 - a_plus_1 * cos_w0);
+        let b2 = a * (a_plus_1 - a_minus_1 * cos_w0 - two_sqrt_a_alpha);
+        let a0 = a_plus_1 + a_minus_1 * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * (a_minus_1 + a_plus_1 * cos_w0);
+        let a2 = a_plus_1 + a_minus_1 * cos_w0 - two_sqrt_a_alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+
+    fn peaking(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate <= 100.0 {
+            return Self::IDENTITY;
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * (freq / sample_rate).clamp(0.001, 0.45);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+
+    fn high_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate <= 100.0 {
+            return Self::IDENTITY;
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * (freq / sample_rate).clamp(0.001, 0.45);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * 0.5 * std::f32::consts::SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a_plus_1 = a + 1.0;
+        let a_minus_1 = a - 1.0;
+
+        let b0 = a * (a_plus_1 + a_minus_1 * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * (a_minus_1 + a_plus_1 * cos_w0);
+        let b2 = a * (a_plus_1 + a_minus_1 * cos_w0 - two_sqrt_a_alpha);
+        let a0 = a_plus_1 - a_minus_1 * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * (a_minus_1 - a_plus_1 * cos_w0);
+        let a2 = a_plus_1 - a_minus_1 * cos_w0 - two_sqrt_a_alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BiquadState {
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl BiquadState {
+    #[inline]
+    fn process(&mut self, c: &BiquadCoeffs, x: f32) -> f32 {
+        let y = c.b0 * x + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = if y.is_finite() { y } else { 0.0 };
+        self.y1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ThreeBandBank {
+    low: BiquadCoeffs,
+    mid: BiquadCoeffs,
+    high: BiquadCoeffs,
+    states: [[BiquadState; 3]; MAX_DSP_CHANNELS],
+    last: EqSettings,
+}
+
+impl ThreeBandBank {
+    fn new() -> Self {
+        Self {
+            low: BiquadCoeffs::IDENTITY,
+            mid: BiquadCoeffs::IDENTITY,
+            high: BiquadCoeffs::IDENTITY,
+            states: [[BiquadState::default(); 3]; MAX_DSP_CHANNELS],
+            last: EqSettings::default(),
+        }
+    }
+
+    fn update(&mut self, sr: f32, next: EqSettings) {
+        if (self.last.enabled == next.enabled)
+            && (self.last.low_db - next.low_db).abs() < 0.02
+            && (self.last.mid_db - next.mid_db).abs() < 0.02
+            && (self.last.high_db - next.high_db).abs() < 0.02
+        {
+            return;
+        }
+        self.last = next;
+        if next.is_flat() {
+            self.low = BiquadCoeffs::IDENTITY;
+            self.mid = BiquadCoeffs::IDENTITY;
+            self.high = BiquadCoeffs::IDENTITY;
+        } else {
+            self.low = BiquadCoeffs::low_shelf(sr, 120.0, next.low_db);
+            self.mid = BiquadCoeffs::peaking(sr, 1000.0, 0.9, next.mid_db);
+            self.high = BiquadCoeffs::high_shelf(sr, 6500.0, next.high_db);
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, ch: usize, mut s: f32) -> f32 {
+        if self.last.is_flat() {
+            return s;
+        }
+        let ch = ch % MAX_DSP_CHANNELS;
+        s = self.states[ch][0].process(&self.low, s);
+        s = self.states[ch][1].process(&self.mid, s);
+        self.states[ch][2].process(&self.high, s)
+    }
+}
+
+struct AtomicTrackDsp {
+    enabled: AtomicBool,
+    low_bits: AtomicU32,
+    mid_bits: AtomicU32,
+    high_bits: AtomicU32,
+    norm_gain_bits: AtomicU32,
+}
+
+impl AtomicTrackDsp {
+    fn new(eq: EqSettings, normalize_db: Option<f32>) -> Self {
+        let eq = eq.normalized();
+        let norm_lin = normalize_db.map(db_to_linear).unwrap_or(1.0).clamp(0.1, 4.0);
+        Self {
+            enabled: AtomicBool::new(eq.enabled),
+            low_bits: AtomicU32::new(eq.low_db.to_bits()),
+            mid_bits: AtomicU32::new(eq.mid_db.to_bits()),
+            high_bits: AtomicU32::new(eq.high_db.to_bits()),
+            norm_gain_bits: AtomicU32::new(norm_lin.to_bits()),
+        }
+    }
+
+    fn store_eq(&self, eq: EqSettings) {
+        let eq = eq.normalized();
+        self.enabled.store(eq.enabled, Ordering::Relaxed);
+        self.low_bits.store(eq.low_db.to_bits(), Ordering::Relaxed);
+        self.mid_bits.store(eq.mid_db.to_bits(), Ordering::Relaxed);
+        self.high_bits.store(eq.high_db.to_bits(), Ordering::Relaxed);
+    }
+
+    fn store_normalize(&self, normalize_db: Option<f32>) {
+        let norm_lin = normalize_db
+            .filter(|v| v.is_finite())
+            .map(|db| db_to_linear(db.clamp(-18.0, 12.0)))
+            .unwrap_or(1.0)
+            .clamp(0.1, 4.0);
+        self.norm_gain_bits.store(norm_lin.to_bits(), Ordering::Relaxed);
+    }
+
+    fn load_eq(&self) -> EqSettings {
+        EqSettings {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            low_db: f32::from_bits(self.low_bits.load(Ordering::Relaxed)),
+            mid_db: f32::from_bits(self.mid_bits.load(Ordering::Relaxed)),
+            high_db: f32::from_bits(self.high_bits.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn load_norm_gain(&self) -> f32 {
+        f32::from_bits(self.norm_gain_bits.load(Ordering::Relaxed))
+    }
+}
+
+struct AtomicMasterDsp {
+    enabled: AtomicBool,
+    low_bits: AtomicU32,
+    mid_bits: AtomicU32,
+    high_bits: AtomicU32,
+    limiter_enabled: AtomicBool,
+    ceiling_lin_bits: AtomicU32,
+}
+
+impl AtomicMasterDsp {
+    fn new(dsp: MasterDsp) -> Self {
+        let eq = dsp.eq.normalized();
+        let ceiling_lin = db_to_linear(dsp.limiter_ceiling_db.clamp(-6.0, -0.1)).clamp(0.25, 0.99);
+        Self {
+            enabled: AtomicBool::new(eq.enabled),
+            low_bits: AtomicU32::new(eq.low_db.to_bits()),
+            mid_bits: AtomicU32::new(eq.mid_db.to_bits()),
+            high_bits: AtomicU32::new(eq.high_db.to_bits()),
+            limiter_enabled: AtomicBool::new(dsp.limiter_enabled),
+            ceiling_lin_bits: AtomicU32::new(ceiling_lin.to_bits()),
+        }
+    }
+
+    fn store(&self, dsp: MasterDsp) {
+        let eq = dsp.eq.normalized();
+        let ceiling_lin = db_to_linear(dsp.limiter_ceiling_db.clamp(-6.0, -0.1)).clamp(0.25, 0.99);
+        self.enabled.store(eq.enabled, Ordering::Relaxed);
+        self.low_bits.store(eq.low_db.to_bits(), Ordering::Relaxed);
+        self.mid_bits.store(eq.mid_db.to_bits(), Ordering::Relaxed);
+        self.high_bits.store(eq.high_db.to_bits(), Ordering::Relaxed);
+        self.limiter_enabled.store(dsp.limiter_enabled, Ordering::Relaxed);
+        self.ceiling_lin_bits.store(ceiling_lin.to_bits(), Ordering::Relaxed);
+    }
+
+    fn load_eq(&self) -> EqSettings {
+        EqSettings {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            low_db: f32::from_bits(self.low_bits.load(Ordering::Relaxed)),
+            mid_db: f32::from_bits(self.mid_bits.load(Ordering::Relaxed)),
+            high_db: f32::from_bits(self.high_bits.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn load_limiter(&self) -> (bool, f32) {
+        (
+            self.limiter_enabled.load(Ordering::Relaxed),
+            f32::from_bits(self.ceiling_lin_bits.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+#[inline]
+fn soft_limit(s: f32, ceiling: f32) -> f32 {
+    let abs = s.abs();
+    let knee = ceiling * 0.72;
+    if abs <= knee {
+        return s;
+    }
+    let span = (ceiling - knee).max(0.01);
+    let over = (abs - knee) / span;
+    let shaped = knee + span * over.tanh();
+    s.signum() * shaped.min(ceiling)
+}
+
+/// Lock-free peak-metering + 3-band EQ + soft-limiter wrapper around any `rodio::Source`.
 struct MeteredSource<S> {
     inner: S,
     peak_bits: Arc<AtomicU32>,
+    track_dsp: Arc<AtomicTrackDsp>,
+    master_dsp: Arc<AtomicMasterDsp>,
+    channels: usize,
+    sample_rate: f32,
+    ch_idx: usize,
+    track_bank: ThreeBandBank,
+    master_bank: ThreeBandBank,
+    norm_gain: f32,
+    limiter_enabled: bool,
+    limiter_ceiling: f32,
     local_peak: f32,
     sample_counter: u16,
 }
 
-impl<S> MeteredSource<S> {
-    fn new(inner: S, peak_bits: Arc<AtomicU32>) -> Self {
+impl<S: Source> MeteredSource<S> {
+    fn new(
+        inner: S,
+        peak_bits: Arc<AtomicU32>,
+        track_dsp: Arc<AtomicTrackDsp>,
+        master_dsp: Arc<AtomicMasterDsp>,
+    ) -> Self {
+        let channels = inner.channels().get() as usize;
+        let sample_rate = inner.sample_rate().get() as f32;
+        let mut track_bank = ThreeBandBank::new();
+        track_bank.update(sample_rate, track_dsp.load_eq());
+        let mut master_bank = ThreeBandBank::new();
+        master_bank.update(sample_rate, master_dsp.load_eq());
+        let (limiter_enabled, limiter_ceiling) = master_dsp.load_limiter();
         Self {
             inner,
             peak_bits,
+            norm_gain: track_dsp.load_norm_gain(),
+            track_dsp,
+            master_dsp,
+            channels: channels.max(1),
+            sample_rate,
+            ch_idx: 0,
+            track_bank,
+            master_bank,
+            limiter_enabled,
+            limiter_ceiling,
             local_peak: 0.0,
             sample_counter: 0,
         }
+    }
+
+    fn sync_params(&mut self) {
+        self.track_bank.update(self.sample_rate, self.track_dsp.load_eq());
+        self.master_bank.update(self.sample_rate, self.master_dsp.load_eq());
+        self.norm_gain = self.track_dsp.load_norm_gain();
+        let (lim_on, ceil) = self.master_dsp.load_limiter();
+        self.limiter_enabled = lim_on;
+        self.limiter_ceiling = ceil;
     }
 
     #[inline]
@@ -232,13 +618,22 @@ impl<S: Source> Iterator for MeteredSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = self.inner.next()?;
+        let mut s = self.inner.next()?;
+        s *= self.norm_gain;
+        let ch = self.ch_idx;
+        self.ch_idx = (ch + 1) % self.channels;
+        s = self.track_bank.process(ch, s);
+        s = self.master_bank.process(ch, s);
+        if self.limiter_enabled {
+            s = soft_limit(s, self.limiter_ceiling);
+        }
         let abs = s.abs();
         if abs > self.local_peak {
             self.local_peak = abs;
         }
         self.sample_counter = self.sample_counter.wrapping_add(1);
         if self.sample_counter & 127 == 0 {
+            self.sync_params();
             self.flush_peak();
         }
         Some(s)
@@ -276,6 +671,8 @@ pub struct PlayOptions {
     pub delay_secs: f32,
     pub duck_role: DuckRole,
     pub duck_depth: f32,
+    pub eq: EqSettings,
+    pub normalize_db: Option<f32>,
 }
 
 impl Default for PlayOptions {
@@ -288,6 +685,8 @@ impl Default for PlayOptions {
             delay_secs: 0.0,
             duck_role: DuckRole::Normal,
             duck_depth: 0.25,
+            eq: EqSettings::default(),
+            normalize_db: None,
         }
     }
 }
@@ -315,6 +714,7 @@ pub struct Instance {
     smoothed_volume: f32,
     duck_envelope: f32,
     raw_peak: Arc<AtomicU32>,
+    track_dsp: Arc<AtomicTrackDsp>,
     buffer: SamplesBuffer,
     player: Option<Player>,
 }
@@ -345,6 +745,7 @@ pub struct SoundEngine {
     dying: Vec<DyingVoice>,
     cues: Vec<CueVoice>,
     last_tick: Instant,
+    master_dsp: Arc<AtomicMasterDsp>,
     pub audio_available: bool,
     pub cue_available: bool,
     pub telemetry: AudioTelemetry,
@@ -395,6 +796,7 @@ impl SoundEngine {
             dying: Vec::new(),
             cues: Vec::new(),
             last_tick: Instant::now(),
+            master_dsp: Arc::new(AtomicMasterDsp::new(MasterDsp::default())),
             audio_available,
             cue_available,
             telemetry: AudioTelemetry {
@@ -464,12 +866,35 @@ impl SoundEngine {
         }
     }
 
-    fn make_player(&self, buffer: &SamplesBuffer, peak_bits: Arc<AtomicU32>) -> Option<Player> {
+    fn make_player(
+        &self,
+        buffer: &SamplesBuffer,
+        peak_bits: Arc<AtomicU32>,
+        track_dsp: Arc<AtomicTrackDsp>,
+    ) -> Option<Player> {
         let sink = self.sink.as_ref()?;
         let player = Player::connect_new(sink.mixer());
-        player.append(MeteredSource::new(buffer.clone(), peak_bits));
+        player.append(MeteredSource::new(
+            buffer.clone(),
+            peak_bits,
+            track_dsp,
+            self.master_dsp.clone(),
+        ));
         player.set_volume(0.0);
         Some(player)
+    }
+
+    pub fn set_master_dsp(&self, dsp: MasterDsp) {
+        self.master_dsp.store(dsp);
+    }
+
+    pub fn set_track_dsp(&self, track_id: &str, eq: EqSettings, normalize_db: Option<f32>) {
+        for inst in &self.instances {
+            if inst.track_id == track_id {
+                inst.track_dsp.store_eq(eq);
+                inst.track_dsp.store_normalize(normalize_db);
+            }
+        }
     }
 
     pub fn play(
@@ -530,8 +955,9 @@ impl SoundEngine {
         let now = Instant::now();
         let delay = clamp_f32(opts.delay_secs, 0.0, 30.0);
         let raw_peak = Arc::new(AtomicU32::new(0));
+        let track_dsp = Arc::new(AtomicTrackDsp::new(opts.eq, opts.normalize_db));
         let player = if delay <= 0.005 {
-            self.make_player(&decoded.buffer, raw_peak.clone())
+            self.make_player(&decoded.buffer, raw_peak.clone(), track_dsp.clone())
         } else {
             None
         };
@@ -562,6 +988,7 @@ impl SoundEngine {
             smoothed_volume: 0.0,
             duck_envelope: 1.0,
             raw_peak,
+            track_dsp,
             buffer: decoded.buffer.clone(),
             player,
         });
@@ -639,7 +1066,12 @@ impl SoundEngine {
                     let next = Player::connect_new(sink.mixer());
                     let mut source = inst.buffer.clone();
                     let _ = source.try_seek(dur);
-                    next.append(MeteredSource::new(source, inst.raw_peak.clone()));
+                    next.append(MeteredSource::new(
+                        source,
+                        inst.raw_peak.clone(),
+                        inst.track_dsp.clone(),
+                        self.master_dsp.clone(),
+                    ));
                     next.set_volume(inst.smoothed_volume);
                     inst.player = Some(next);
                 }
@@ -784,6 +1216,8 @@ impl SoundEngine {
                         player.append(MeteredSource::new(
                             inst.buffer.clone(),
                             inst.raw_peak.clone(),
+                            inst.track_dsp.clone(),
+                            self.master_dsp.clone(),
                         ));
                         player.set_volume(0.0);
                         inst.player = Some(player);
@@ -812,6 +1246,8 @@ impl SoundEngine {
                             player.append(MeteredSource::new(
                                 inst.buffer.clone(),
                                 inst.raw_peak.clone(),
+                                inst.track_dsp.clone(),
+                                self.master_dsp.clone(),
                             ));
                             player.set_volume(inst.smoothed_volume);
                             inst.player = Some(player);
@@ -1127,5 +1563,34 @@ mod tests {
         let decoded = decode_audio(tiny_wav()).unwrap();
         assert_eq!(decoded.channels(), 1);
         assert!(decoded.duration_ms() >= 240 && decoded.duration_ms() <= 260);
+        assert!(decoded.rms_dbfs <= decoded.peak_dbfs + 0.5);
+    }
+
+    #[test]
+    fn biquad_eq_and_soft_limiter_process_samples_cleanly() {
+        let sr = 44100.0;
+        let td = Arc::new(AtomicTrackDsp::new(EqSettings::default(), None));
+        let md = Arc::new(AtomicMasterDsp::new(MasterDsp::default()));
+        let peak = Arc::new(AtomicU32::new(0));
+        let decoded = decode_audio(tiny_wav()).unwrap();
+        let src = MeteredSource::new(decoded.buffer.clone(), peak.clone(), td.clone(), md.clone());
+        let dry: Vec<f32> = src.take(256).collect();
+        let orig: Vec<f32> = decoded.buffer.take(256).collect();
+        assert_eq!(dry.len(), orig.len());
+        // With flat EQ and below-knee amplitude (~0.25), output matches dry input.
+        for (a, b) in dry.iter().zip(orig.iter()) {
+            assert!((a - b).abs() < 1e-4, "dry={a} orig={b}");
+        }
+
+        // Test soft limiter clamps hot signals cleanly at or below ceiling.
+        let ceil = db_to_linear(-1.0);
+        let limited = soft_limit(3.5, ceil);
+        assert!(limited <= ceil + 1e-5 && limited > ceil * 0.8);
+        assert!((suggested_normalize_db(-22.0, -10.0) - 8.0).abs() < 0.01);
+        // Peak headroom caps normalize gain so peaks never exceed -1.0 dBFS.
+        assert!((suggested_normalize_db(-22.0, -3.0) - 2.0).abs() < 0.01);
+        let mut bank = ThreeBandBank::new();
+        bank.update(sr, EqSettings { enabled: true, low_db: 6.0, mid_db: 0.0, high_db: 0.0 });
+        assert!(bank.process(0, 0.25).abs() > 0.25);
     }
 }

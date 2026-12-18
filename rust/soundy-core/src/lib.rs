@@ -34,8 +34,8 @@ pub use scenes::{clean_name, clean_tracks, valid_track_id, ImportedScene, SceneS
 pub use theme::{format_time_secs, ThemeConfig, ThemePalette, ThemePreset};
 pub use track::{is_audio_path, natural_cmp, track_id};
 pub use track_config::{
-    build_target_rel, clean_hotkey, DuckRole, PadCategory, TrackConfig, TrackConfigStore,
-    TrackDefaults,
+    build_target_rel, clean_hotkey, DuckRole, EqSettings, PadCategory, TrackBookmark, TrackConfig,
+    TrackConfigStore, TrackDefaults,
 };
 pub use updater::{
     is_newer_version, parse_github_release, parse_semver, UpdateCheck, ANDROID_ASSET_NAME,

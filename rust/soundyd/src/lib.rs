@@ -699,6 +699,11 @@ async fn api_edit_track(
         || req.category.is_some()
         || req.color.is_some()
         || req.clear_color
+        || req.eq.is_some()
+        || req.normalize_db.is_some()
+        || req.clear_normalize
+        || req.note.is_some()
+        || req.bookmarks.is_some()
     {
         let mut cfg = state.track_config.lock().unwrap();
         let mut next = cfg
@@ -738,6 +743,20 @@ async fn api_edit_track(
             next.color = None;
         } else if let Some(col) = req.color {
             next.color = Some(col);
+        }
+        if let Some(eq) = req.eq {
+            next.eq = eq;
+        }
+        if req.clear_normalize {
+            next.normalize_db = None;
+        } else if let Some(norm) = req.normalize_db {
+            next.normalize_db = Some(norm);
+        }
+        if let Some(ref note) = req.note {
+            next.note = note.clone();
+        }
+        if let Some(ref bookmarks) = req.bookmarks {
+            next.bookmarks = bookmarks.clone();
         }
         if let Err(err) = cfg.set_settings(&active_id, next) {
             tracing::error!("saving track settings: {err}");

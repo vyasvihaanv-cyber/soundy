@@ -34,6 +34,8 @@ pub struct Scene {
     pub tracks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -117,6 +119,16 @@ pub struct TrackEditRequest {
     pub color: Option<[u8; 3]>,
     #[serde(default)]
     pub clear_color: bool,
+    #[serde(default)]
+    pub eq: Option<crate::EqSettings>,
+    #[serde(default)]
+    pub normalize_db: Option<f32>,
+    #[serde(default)]
+    pub clear_normalize: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub bookmarks: Option<Vec<crate::TrackBookmark>>,
 }
 
 /// Response body for `POST /api/tracks/{id}/edit`.

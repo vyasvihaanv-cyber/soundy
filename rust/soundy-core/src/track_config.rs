@@ -71,6 +71,60 @@ impl PadCategory {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EqSettings {
+    pub enabled: bool,
+    pub low_db: f32,
+    pub mid_db: f32,
+    pub high_db: f32,
+}
+
+impl EqSettings {
+    pub fn normalized(self) -> Self {
+        let clamp_db = |v: f32| if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 };
+        Self {
+            enabled: self.enabled,
+            low_db: clamp_db(self.low_db),
+            mid_db: clamp_db(self.mid_db),
+            high_db: clamp_db(self.high_db),
+        }
+    }
+
+    pub fn is_flat(&self) -> bool {
+        !self.enabled
+            || (self.low_db.abs() < 0.05 && self.mid_db.abs() < 0.05 && self.high_db.abs() < 0.05)
+    }
+}
+
+fn is_flat_eq(eq: &EqSettings) -> bool {
+    !eq.enabled && eq.low_db.abs() < 0.01 && eq.mid_db.abs() < 0.01 && eq.high_db.abs() < 0.01
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrackBookmark {
+    pub time_secs: f32,
+    pub label: String,
+}
+
+impl TrackBookmark {
+    pub fn clean(self) -> Option<Self> {
+        let label = self.label.trim().chars().take(60).collect::<String>();
+        if !self.time_secs.is_finite() || self.time_secs < 0.0 {
+            return None;
+        }
+        Some(Self {
+            time_secs: self.time_secs.clamp(0.0, 86_400.0),
+            label: if label.is_empty() {
+                "Cue".to_string()
+            } else {
+                label
+            },
+        })
+    }
+}
+
 /// Per-sound playback defaults applied when triggering a pad.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +149,14 @@ pub struct TrackDefaults {
     pub category: PadCategory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "is_flat_eq")]
+    pub eq: EqSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalize_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<TrackBookmark>,
 }
 
 impl Default for TrackDefaults {
@@ -110,6 +172,10 @@ impl Default for TrackDefaults {
             hotkey: None,
             category: PadCategory::Default,
             color: None,
+            eq: EqSettings::default(),
+            normalize_db: None,
+            note: String::new(),
+            bookmarks: Vec::new(),
         }
     }
 }
@@ -141,6 +207,19 @@ impl TrackDefaults {
         } else {
             0.25
         };
+        let normalize_db = self
+            .normalize_db
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-18.0, 12.0));
+        let mut bookmarks: Vec<TrackBookmark> = self
+            .bookmarks
+            .iter()
+            .cloned()
+            .filter_map(TrackBookmark::clean)
+            .collect();
+        bookmarks.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        bookmarks.truncate(32);
+        let note = self.note.trim().chars().take(400).collect();
         Self {
             gain,
             looping: self.looping,
@@ -152,6 +231,10 @@ impl TrackDefaults {
             hotkey: self.hotkey.as_deref().and_then(clean_hotkey),
             category: self.category,
             color: self.color,
+            eq: self.eq.normalized(),
+            normalize_db,
+            note,
+            bookmarks,
         }
     }
 
@@ -166,6 +249,10 @@ impl TrackDefaults {
             && self.hotkey.is_none()
             && self.category == PadCategory::Default
             && self.color.is_none()
+            && is_flat_eq(&self.eq)
+            && self.normalize_db.is_none()
+            && self.note.trim().is_empty()
+            && self.bookmarks.is_empty()
     }
 }
 
@@ -486,6 +573,18 @@ mod tests {
                     hotkey: Some(" F1 ".into()),
                     category: PadCategory::Music,
                     color: Some([0x3b, 0x82, 0xf6]),
+                    eq: EqSettings {
+                        enabled: true,
+                        low_db: 4.0,
+                        mid_db: -2.0,
+                        high_db: 18.0,
+                    },
+                    normalize_db: Some(-3.5),
+                    note: "  Watch conductor  ".into(),
+                    bookmarks: vec![
+                        TrackBookmark { time_secs: 45.0, label: "Chorus".into() },
+                        TrackBookmark { time_secs: 12.0, label: "Intro".into() },
+                    ],
                 },
             )
             .unwrap();
@@ -503,6 +602,12 @@ mod tests {
         assert_eq!(s.duck_role, DuckRole::DuckOthers);
         assert!((s.duck_depth - 0.4).abs() < 0.001);
         assert_eq!(s.hotkey.as_deref(), Some("F1"));
+        assert!(s.eq.enabled);
+        assert!((s.eq.high_db - 12.0).abs() < 0.001);
+        assert_eq!(s.normalize_db, Some(-3.5));
+        assert_eq!(s.note, "Watch conductor");
+        assert_eq!(s.bookmarks.len(), 2);
+        assert_eq!(s.bookmarks[0].label, "Intro");
 
         assert!(reloaded.remove_track("aaaaaaaaaaaa").unwrap());
         assert_eq!(reloaded.config().order, vec!["ffffffffffff"]);

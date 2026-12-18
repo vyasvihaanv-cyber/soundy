@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use soundy_core::{MixerPermission, ThemeConfig, ThemePreset};
+use soundy_core::{EqSettings, MixerPermission, ThemeConfig, ThemePreset};
 
 const ALL_SOUNDS: &str = "__all__";
 
@@ -234,6 +234,177 @@ impl SessionSnapshot {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct MasterDspConfig {
+    pub eq: EqSettings,
+    pub limiter_enabled: bool,
+    pub limiter_ceiling_db: f32,
+}
+
+impl Default for MasterDspConfig {
+    fn default() -> Self {
+        Self {
+            eq: EqSettings::default(),
+            limiter_enabled: true,
+            limiter_ceiling_db: -0.5,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PadDensity {
+    Compact,
+    #[default]
+    Standard,
+    Expanded,
+}
+
+impl PadDensity {
+    pub const ALL: [PadDensity; 3] = [
+        PadDensity::Compact,
+        PadDensity::Standard,
+        PadDensity::Expanded,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PadDensity::Compact => "Compact",
+            PadDensity::Standard => "Standard",
+            PadDensity::Expanded => "Expanded",
+        }
+    }
+
+    pub fn pad_height(self) -> f32 {
+        match self {
+            PadDensity::Compact => 68.0,
+            PadDensity::Standard => 84.0,
+            PadDensity::Expanded => 104.0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct PadGridPrefs {
+    pub density: PadDensity,
+    /// `0` = Auto-fit by window width; `2..=8` = fixed column count.
+    pub columns: u8,
+    pub card_scale: f32,
+    pub show_tags: bool,
+}
+
+impl Default for PadGridPrefs {
+    fn default() -> Self {
+        Self {
+            density: PadDensity::Standard,
+            columns: 0,
+            card_scale: 1.0,
+            show_tags: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GestureAction {
+    #[default]
+    None,
+    NextScene,
+    PrevScene,
+    CrossfadeNext,
+    Panic,
+    StopAll,
+    ToggleLiveLock,
+    ZoomInGrid,
+    ZoomOutGrid,
+}
+
+impl GestureAction {
+    pub const ALL: [GestureAction; 9] = [
+        GestureAction::None,
+        GestureAction::NextScene,
+        GestureAction::PrevScene,
+        GestureAction::CrossfadeNext,
+        GestureAction::Panic,
+        GestureAction::StopAll,
+        GestureAction::ToggleLiveLock,
+        GestureAction::ZoomInGrid,
+        GestureAction::ZoomOutGrid,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GestureAction::None => "Disabled",
+            GestureAction::NextScene => "Next Scene",
+            GestureAction::PrevScene => "Previous Scene",
+            GestureAction::CrossfadeNext => "Crossfade Next Scene",
+            GestureAction::Panic => "Panic (Fade All)",
+            GestureAction::StopAll => "Stop All Sounds",
+            GestureAction::ToggleLiveLock => "Toggle Live Lock",
+            GestureAction::ZoomInGrid => "Zoom In Pad Grid",
+            GestureAction::ZoomOutGrid => "Zoom Out Pad Grid",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct GestureMap {
+    pub swipe_left: GestureAction,
+    pub swipe_right: GestureAction,
+    pub overscroll_down: GestureAction,
+    pub overscroll_up: GestureAction,
+    pub pinch_zoom_grid: bool,
+    pub horiz_swipe_threshold: f32,
+}
+
+impl Default for GestureMap {
+    fn default() -> Self {
+        Self {
+            swipe_left: GestureAction::NextScene,
+            swipe_right: GestureAction::PrevScene,
+            overscroll_down: GestureAction::NextScene,
+            overscroll_up: GestureAction::PrevScene,
+            pinch_zoom_grid: true,
+            horiz_swipe_threshold: 140.0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PreShowCheckItem {
+    pub label: String,
+    pub checked: bool,
+}
+
+pub fn default_pre_show_checklist() -> Vec<PreShowCheckItem> {
+    vec![
+        PreShowCheckItem {
+            label: "Test Main speaker output chime".to_string(),
+            checked: false,
+        },
+        PreShowCheckItem {
+            label: "Verify Headphone Cue (PFL) monitoring".to_string(),
+            checked: false,
+        },
+        PreShowCheckItem {
+            label: "Run automated library Loudness & Integrity scan".to_string(),
+            checked: false,
+        },
+        PreShowCheckItem {
+            label: "Verify Phone / WebUI / Bluetooth remote mixer link".to_string(),
+            checked: false,
+        },
+        PreShowCheckItem {
+            label: "Enable Live Lock (Ctrl+L) before doors open".to_string(),
+            checked: false,
+        },
+    ]
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Prefs {
@@ -299,6 +470,14 @@ pub struct Prefs {
     pub scroll_swipe_reset_ms: u32,
     #[serde(default)]
     pub scroll_swipe_invert: bool,
+    #[serde(default)]
+    pub master_dsp: MasterDspConfig,
+    #[serde(default)]
+    pub pad_grid: PadGridPrefs,
+    #[serde(default)]
+    pub gestures: GestureMap,
+    #[serde(default = "default_pre_show_checklist")]
+    pub pre_show_checklist: Vec<PreShowCheckItem>,
 }
 
 impl Default for Prefs {
@@ -336,6 +515,10 @@ impl Default for Prefs {
             scroll_swipe_cooldown_ms: default_swipe_cooldown_ms(),
             scroll_swipe_reset_ms: default_swipe_reset_ms(),
             scroll_swipe_invert: false,
+            master_dsp: MasterDspConfig::default(),
+            pad_grid: PadGridPrefs::default(),
+            gestures: GestureMap::default(),
+            pre_show_checklist: default_pre_show_checklist(),
         }
     }
 }
@@ -379,6 +562,22 @@ impl Prefs {
         prefs.scroll_swipe_threshold = prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
         prefs.scroll_swipe_cooldown_ms = prefs.scroll_swipe_cooldown_ms.clamp(150, 1500);
         prefs.scroll_swipe_reset_ms = prefs.scroll_swipe_reset_ms.clamp(100, 800);
+        prefs.master_dsp.eq = prefs.master_dsp.eq.normalized();
+        if !prefs.master_dsp.limiter_ceiling_db.is_finite() {
+            prefs.master_dsp.limiter_ceiling_db = -0.5;
+        }
+        prefs.master_dsp.limiter_ceiling_db = prefs.master_dsp.limiter_ceiling_db.clamp(-6.0, -0.1);
+        if prefs.pad_grid.columns > 8 {
+            prefs.pad_grid.columns = 8;
+        }
+        if !prefs.pad_grid.card_scale.is_finite() {
+            prefs.pad_grid.card_scale = 1.0;
+        }
+        prefs.pad_grid.card_scale = prefs.pad_grid.card_scale.clamp(0.75, 1.5);
+        if !prefs.gestures.horiz_swipe_threshold.is_finite() {
+            prefs.gestures.horiz_swipe_threshold = 140.0;
+        }
+        prefs.gestures.horiz_swipe_threshold = prefs.gestures.horiz_swipe_threshold.clamp(60.0, 400.0);
         prefs
     }
 
@@ -533,5 +732,10 @@ mod tests {
         assert_eq!(legacy.scroll_swipe_cooldown_ms, 450);
         assert_eq!(legacy.scroll_swipe_reset_ms, 240);
         assert!(!legacy.scroll_swipe_invert);
+        assert!(legacy.master_dsp.limiter_enabled);
+        assert_eq!(legacy.pad_grid.density, super::PadDensity::Standard);
+        assert_eq!(legacy.gestures.swipe_left, super::GestureAction::NextScene);
+        assert_eq!(legacy.gestures.swipe_right, super::GestureAction::PrevScene);
+        assert_eq!(legacy.pre_show_checklist.len(), 5);
     }
 }

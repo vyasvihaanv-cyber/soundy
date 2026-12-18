@@ -676,7 +676,12 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
         port,
         "/api/scenes",
         &serde_json::json!({
-            "scenes": [{ "id": "scene1", "name": "Act 1", "tracks": [creak_id, bell_id] }]
+            "scenes": [{
+                "id": "scene1",
+                "name": "Act 1",
+                "tracks": [creak_id, bell_id],
+                "note": "Cue lights on door creak"
+            }]
         }),
     )
     .await;
@@ -705,7 +710,11 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
             "delaySecs": 2.0,
             "duckRole": "duckOthers",
             "duckDepth": 0.3,
-            "hotkey": "F2"
+            "hotkey": "F2",
+            "eq": { "enabled": true, "lowDb": 3.5, "midDb": -2.0, "highDb": 1.5 },
+            "normalizeDb": -4.5,
+            "note": "Wait for actor step",
+            "bookmarks": [{ "label": "Squeak", "timeSecs": 0.4 }]
         }),
     )
     .await;
@@ -718,6 +727,7 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
     assert!(lib.join("Act 1/SFX/Heavy Creak.wav").is_file());
     assert!(!lib.join("Doors/Creak.wav").exists());
     assert_eq!(edit_json["scenes"][0]["tracks"], serde_json::json!([new_id, bell_id]));
+    assert_eq!(edit_json["scenes"][0]["note"], "Cue lights on door creak");
     assert_eq!(edit_json["config"]["order"], serde_json::json!([bell_id, new_id]));
     let saved = &edit_json["config"]["settings"][&new_id];
     assert_eq!(saved["looping"], true);
@@ -725,6 +735,21 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
     assert_eq!(saved["delaySecs"], 2.0);
     assert_eq!(saved["duckRole"], "duckOthers");
     assert_eq!(saved["hotkey"], "F2");
+    assert_eq!(saved["eq"]["enabled"], true);
+    assert_eq!(saved["eq"]["lowDb"], 3.5);
+    assert_eq!(saved["normalizeDb"], -4.5);
+    assert_eq!(saved["note"], "Wait for actor step");
+    assert_eq!(saved["bookmarks"][0]["label"], "Squeak");
+
+    let clear_norm_res = json(
+        "POST",
+        port,
+        &format!("/api/tracks/{new_id}/edit"),
+        &serde_json::json!({ "clearNormalize": true }),
+    )
+    .await;
+    assert_eq!(clear_norm_res.status, 200);
+    assert!(clear_norm_res.json()["config"]["settings"][&new_id]["normalizeDb"].is_null());
 
     let del_res = send(port, "DELETE", &format!("/api/tracks/{new_id}"), &[], &[]).await;
     assert_eq!(del_res.status, 200);
@@ -732,6 +757,7 @@ async fn track_edit_order_settings_and_delete_update_scenes_and_disk() {
     let lib_after = get(port, "/api/library").await.json();
     assert_eq!(lib_after["tracks"].as_array().unwrap().len(), 1);
     assert_eq!(lib_after["scenes"][0]["tracks"], serde_json::json!([bell_id]));
+    assert_eq!(lib_after["scenes"][0]["note"], "Cue lights on door creak");
 
     handle.shutdown().await;
     let _ = fs::remove_dir_all(&base);
