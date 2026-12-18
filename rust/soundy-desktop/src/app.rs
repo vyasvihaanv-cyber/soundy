@@ -382,6 +382,13 @@ pub struct SoundyApp {
     last_session_snap: Instant,
     applied_theme: Option<ThemeConfig>,
     themes_open: bool,
+    hovered_pad_id: Option<String>,
+    frame_hovered_pad: Option<String>,
+    scene_swipe_pull: f32,
+    scene_swipe_last_scroll: Option<Instant>,
+    scene_swipe_cooldown: Option<Instant>,
+    scroll_zone_at_top: bool,
+    scroll_zone_at_bottom: bool,
     importing: bool,
     import_queue: VecDeque<(String, ImportSource)>,
     toast: Option<Toast>,
@@ -498,6 +505,13 @@ impl SoundyApp {
             last_session_snap: now,
             applied_theme: None,
             themes_open: false,
+            hovered_pad_id: None,
+            frame_hovered_pad: None,
+            scene_swipe_pull: 0.0,
+            scene_swipe_last_scroll: None,
+            scene_swipe_cooldown: None,
+            scroll_zone_at_top: false,
+            scroll_zone_at_bottom: false,
             importing: false,
             import_queue: VecDeque::new(),
             toast: None,
@@ -1252,6 +1266,44 @@ impl SoundyApp {
         self.push_log(format!("Crossfaded to track {track_id} ({fade:.1}s)"));
     }
 
+    fn cut_to_track(&mut self, track_id: &str) {
+        self.engine.stop_all(0.02);
+        self.play_track_with_overrides(track_id, None, Some(0.01));
+        self.push_log(format!("Cut into track {track_id}"));
+    }
+
+    fn perform_pad_hover_action(&mut self, track_id: &str, action: HoverPadAction) {
+        let playing = self
+            .engine
+            .list()
+            .iter()
+            .any(|inst| inst.track_id == track_id);
+        match action {
+            HoverPadAction::Fade => {
+                if playing {
+                    self.engine.stop_track(track_id, Some(2.0));
+                    self.request_state();
+                } else {
+                    self.play_track_with_overrides(track_id, None, Some(2.0));
+                }
+            }
+            HoverPadAction::Crossfade => {
+                self.crossfade_to_track(track_id, None, self.prefs.crossfade_secs);
+            }
+            HoverPadAction::Cut => {
+                self.cut_to_track(track_id);
+            }
+            HoverPadAction::StopOrLoop => {
+                if playing {
+                    self.engine.stop_track(track_id, None);
+                    self.request_state();
+                } else {
+                    self.play_track(track_id, Some(true));
+                }
+            }
+        }
+    }
+
     fn previous_scene(&mut self) {
         let Some(index) = self.previous_scene_target() else {
             self.show_toast(
@@ -1760,6 +1812,10 @@ impl SoundyApp {
     }
 
     fn open_edit_sound(&mut self, track: &Track) {
+        self.open_edit_sound_with_focus(track, false);
+    }
+
+    fn open_edit_sound_with_focus(&mut self, track: &Track, listen_hotkey: bool) {
         if self.deny_if_locked() {
             return;
         }
@@ -1787,11 +1843,11 @@ impl SoundyApp {
             duck_role: defaults.duck_role,
             duck_depth: defaults.duck_depth,
             hotkey: defaults.hotkey.unwrap_or_default(),
-            listening_hotkey: false,
+            listening_hotkey: listen_hotkey,
             category: defaults.category,
             color: defaults.color,
             scenes_checked,
-            focus: true,
+            focus: !listen_hotkey,
         });
     }
 
@@ -2443,6 +2499,24 @@ impl SoundyApp {
             self.toggle_live_lock();
             return;
         }
+        if let Some(hovered_id) = self.hovered_pad_id.clone() {
+            if matches(&sc.hover_fade) {
+                self.perform_pad_hover_action(&hovered_id, HoverPadAction::Fade);
+                return;
+            }
+            if matches(&sc.hover_crossfade) {
+                self.perform_pad_hover_action(&hovered_id, HoverPadAction::Crossfade);
+                return;
+            }
+            if matches(&sc.hover_cut) {
+                self.perform_pad_hover_action(&hovered_id, HoverPadAction::Cut);
+                return;
+            }
+            if matches(&sc.hover_stop_loop) {
+                self.perform_pad_hover_action(&hovered_id, HoverPadAction::StopOrLoop);
+                return;
+            }
+        }
         for hk in &pressed_combos {
             if let Some(scene) = self
                 .scenes
@@ -2453,21 +2527,23 @@ impl SoundyApp {
                 self.select_scene(Some(sid));
                 return;
             }
-            if let Some(track_id) = self
-                .ordered_library()
-                .into_iter()
-                .find(|t| {
-                    self.track_config
-                        .settings
-                        .get(&t.id)
-                        .and_then(|c| c.hotkey.as_deref())
-                        .map(|k| k.eq_ignore_ascii_case(hk))
-                        .unwrap_or(false)
-                })
-                .map(|t| t.id)
-            {
-                self.toggle_pad(&track_id);
-                return;
+            if self.hovered_pad_id.is_none() {
+                if let Some(track_id) = self
+                    .ordered_library()
+                    .into_iter()
+                    .find(|t| {
+                        self.track_config
+                            .settings
+                            .get(&t.id)
+                            .and_then(|c| c.hotkey.as_deref())
+                            .map(|k| k.eq_ignore_ascii_case(hk))
+                            .unwrap_or(false)
+                    })
+                    .map(|t| t.id)
+                {
+                    self.toggle_pad(&track_id);
+                    return;
+                }
             }
         }
         if matches(&sc.crossfade_next) {
@@ -2507,6 +2583,126 @@ impl SoundyApp {
     }
 
     // ---- UI: menu & toolbar ------------------------------------------------
+
+    fn record_scroll_bounds<R>(&mut self, ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        if ui.rect_contains_pointer(out.inner_rect) {
+            let off_y = out.state.clamped_offset().y;
+            if off_y <= 2.0 {
+                self.scroll_zone_at_top = true;
+            }
+            let max_y = (out.content_size.y - out.inner_rect.height()).max(0.0);
+            if off_y >= max_y - 2.0 {
+                self.scroll_zone_at_bottom = true;
+            }
+        }
+    }
+
+    fn handle_scene_scroll_gesture(&mut self, ctx: &egui::Context) {
+        const THRESHOLD: f32 = 160.0;
+        if self.any_modal_open() || self.scenes.is_empty() {
+            self.scene_swipe_pull = 0.0;
+            return;
+        }
+        if let Some(until) = self.scene_swipe_cooldown {
+            if Instant::now() < until {
+                self.scene_swipe_pull = 0.0;
+                return;
+            }
+            self.scene_swipe_cooldown = None;
+        }
+        let delta_y = ctx.input(|i| i.smooth_scroll_delta.y);
+        if delta_y.abs() > 0.25 {
+            // In egui raw_scroll_delta.y < 0 means scrolling down; > 0 means scrolling up.
+            if delta_y < 0.0 && self.scroll_zone_at_bottom {
+                if self.scene_swipe_pull < 0.0 {
+                    self.scene_swipe_pull = 0.0;
+                }
+                self.scene_swipe_pull += -delta_y;
+                self.scene_swipe_last_scroll = Some(Instant::now());
+            } else if delta_y > 0.0 && self.scroll_zone_at_top {
+                if self.scene_swipe_pull > 0.0 {
+                    self.scene_swipe_pull = 0.0;
+                }
+                self.scene_swipe_pull -= delta_y;
+                self.scene_swipe_last_scroll = Some(Instant::now());
+            } else if self.scroll_zone_at_top || self.scroll_zone_at_bottom {
+                self.scene_swipe_pull = 0.0;
+            }
+        } else if let Some(last) = self.scene_swipe_last_scroll {
+            if last.elapsed() > Duration::from_millis(240) {
+                self.scene_swipe_pull *= 0.65;
+                if self.scene_swipe_pull.abs() < 4.0 {
+                    self.scene_swipe_pull = 0.0;
+                    self.scene_swipe_last_scroll = None;
+                }
+            }
+        }
+
+        if self.scene_swipe_pull >= THRESHOLD {
+            self.scene_swipe_pull = 0.0;
+            self.scene_swipe_last_scroll = None;
+            self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(450));
+            self.next_scene();
+        } else if self.scene_swipe_pull <= -THRESHOLD {
+            self.scene_swipe_pull = 0.0;
+            self.scene_swipe_last_scroll = None;
+            self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(450));
+            self.previous_scene();
+        }
+    }
+
+    fn draw_scene_swipe_overlay(&self, ctx: &egui::Context) {
+        const THRESHOLD: f32 = 160.0;
+        let pull = self.scene_swipe_pull;
+        if pull.abs() < 18.0 || self.scenes.is_empty() {
+            return;
+        }
+        let next = pull > 0.0;
+        let progress = (pull.abs() / THRESHOLD).clamp(0.0, 1.0);
+        let pct = (progress * 100.0).round() as i32;
+        let label = if next {
+            match self.next_scene_target() {
+                Some(idx) => format!("v Keep scrolling for Next Scene: {} ({pct}%)", self.scenes[idx].name),
+                None => format!("End of scenes ({pct}%)"),
+            }
+        } else {
+            match self.previous_scene_target() {
+                Some(idx) => format!("^ Keep scrolling for Prev Scene: {} ({pct}%)", self.scenes[idx].name),
+                None => format!("First scene ({pct}%)"),
+            }
+        };
+        let (align, offset) = if next {
+            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0))
+        } else {
+            (Align2::CENTER_TOP, Vec2::new(0.0, 128.0))
+        };
+        egui::Area::new(egui::Id::unique("scene_swipe_overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(align, offset)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal().panel2)
+                    .stroke(Stroke::new(1.5, pal().amber))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        ui.label(RichText::new(label).size(11.5).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(272.0, 5.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_rect, CornerRadius::same(3), pal().input_bg);
+                        let fill_rect = egui::Rect::from_min_size(
+                            bar_rect.min,
+                            Vec2::new(bar_rect.width() * progress, bar_rect.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill_rect, CornerRadius::same(3), pal().amber);
+                    });
+            });
+    }
 
     fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let active_scene = self.active_scene().cloned();
@@ -3297,7 +3493,7 @@ impl SoundyApp {
 
                 let footer_reserve = 42.0;
                 let scroll_h = (ui.available_height() - footer_reserve).max(60.0);
-                ScrollArea::vertical()
+                let scenes_scroll_out = ScrollArea::vertical()
                     .id_salt("scenes_scroll")
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
@@ -3488,6 +3684,7 @@ impl SoundyApp {
                             }
                         }
                     });
+                self.record_scroll_bounds(ui, &scenes_scroll_out);
 
                 if let Some(select) = clicked_scene {
                     self.select_scene(select);
@@ -3811,7 +4008,14 @@ impl SoundyApp {
                     } else {
                         let gap = 8.0;
                         let mut clicked_pad: Option<usize> = None;
+                        let mut hover_act: Option<(String, HoverPadAction)> = None;
                         let mut pad_action: Option<PadContextAction> = None;
+                        let hover_keys = HoverKeyLabels {
+                            fade: self.prefs.shortcuts.hover_fade.as_str(),
+                            crossfade: self.prefs.shortcuts.hover_crossfade.as_str(),
+                            cut: self.prefs.shortcuts.hover_cut.as_str(),
+                            stop_loop: self.prefs.shortcuts.hover_stop_loop.as_str(),
+                        };
                         let scenes_list = self.scenes.clone();
                         let active_scene_id = active_scene.as_ref().map(|s| s.id.clone());
                         let active_scene_name = active_scene.as_ref().map(|s| s.name.clone());
@@ -3820,13 +4024,14 @@ impl SoundyApp {
                         let total_pads = pads.len();
                         let scroll_h = ui.available_height().max(60.0);
                         let mut pad_reorder: Option<(usize, usize)> = None;
-                        ScrollArea::vertical()
+                        let mut frame_hover: Option<String> = None;
+                        let pads_scroll_out = ScrollArea::vertical()
                             .id_salt("pads_scroll")
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let available = (ui.available_width() - 8.0).max(110.0);
-                                let min_pad = 148.0;
+                                let min_pad = 162.0;
                                 let cols = (((available + gap) / (min_pad + gap)).floor() as usize).max(1);
                                 let pad_w = ((available - gap * (cols as f32 - 1.0)) / cols as f32).max(100.0);
                                 Grid::new("pads_grid")
@@ -3834,18 +4039,25 @@ impl SoundyApp {
                                     .spacing(Vec2::new(gap, gap))
                                     .show(ui, |ui| {
                                         for (index, pad) in pads.iter().enumerate() {
-                                            let (resp, dropped_from) = pad_cell(
+                                            let cell = pad_cell(
                                                 ui,
                                                 pad,
                                                 pad_w,
                                                 if can_reorder { Some(index) } else { None },
+                                                &hover_keys,
                                             );
-                                            if let Some(from) = dropped_from {
+                                            if cell.hovered {
+                                                frame_hover = Some(pad.track.id.clone());
+                                            }
+                                            if let Some(from) = cell.dropped_from {
                                                 pad_reorder = Some((from, index));
                                             }
-                                            if resp.clicked() {
+                                            if let Some(act) = cell.hover_action {
+                                                hover_act = Some((pad.track.id.clone(), act));
+                                            } else if cell.response.clicked() {
                                                 clicked_pad = Some(index);
                                             }
+                                            let resp = cell.response;
                                             let track = pad.track.clone();
                                             let is_playing = pad.playing;
                                             let is_first = index == 0;
@@ -3898,6 +4110,12 @@ impl SoundyApp {
                                                     ));
                                                     ui.close();
                                                 }
+                                                if ui.button("Cut into sound (stop others)").clicked() {
+                                                    pad_action = Some(PadContextAction::CutInto(
+                                                        track.id.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
                                                 ui.menu_button("Fade in...", |ui| {
                                                     for secs in [1.0f32, 2.0, 3.0, 5.0] {
                                                         if ui.button(format!("Play with {secs:.0}s fade in")).clicked() {
@@ -3934,6 +4152,12 @@ impl SoundyApp {
                                                 }
                                                 if ui.button("Edit sound & scenes...").clicked() {
                                                     pad_action = Some(PadContextAction::Edit(
+                                                        track.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Assign hotkey...").clicked() {
+                                                    pad_action = Some(PadContextAction::AssignHotkey(
                                                         track.clone(),
                                                     ));
                                                     ui.close();
@@ -4074,6 +4298,13 @@ impl SoundyApp {
                                         }
                                     });
                             });
+                        self.record_scroll_bounds(ui, &pads_scroll_out);
+                        if frame_hover.is_some() {
+                            self.frame_hovered_pad = frame_hover;
+                        }
+                        if let Some((tid, act)) = hover_act {
+                            self.perform_pad_hover_action(&tid, act);
+                        }
                         if let Some((from, to)) = pad_reorder {
                             self.reorder_pad_to(from, to);
                         }
@@ -4091,6 +4322,9 @@ impl SoundyApp {
                                 PadContextAction::CrossfadeInto(id, secs) => {
                                     self.crossfade_to_track(&id, None, secs);
                                 }
+                                PadContextAction::CutInto(id) => {
+                                    self.cut_to_track(&id);
+                                }
                                 PadContextAction::FadeOut(id, secs) => {
                                     self.engine.stop_track(&id, Some(secs));
                                     self.request_state();
@@ -4102,6 +4336,9 @@ impl SoundyApp {
                                 }
                                 PadContextAction::Rename(track) => self.open_rename_sound(&track),
                                 PadContextAction::Edit(track) => self.open_edit_sound(&track),
+                                PadContextAction::AssignHotkey(track) => {
+                                    self.open_edit_sound_with_focus(&track, true);
+                                }
                                 PadContextAction::Move(id, delta, ext) => {
                                     self.move_pad(&id, delta, ext);
                                 }
@@ -7270,6 +7507,10 @@ impl SoundyApp {
                     6 => self.prefs.shortcuts.new_scene = combo,
                     7 => self.prefs.shortcuts.import_zip = combo,
                     8 => self.prefs.shortcuts.refresh_library = combo,
+                    9 => self.prefs.shortcuts.hover_fade = combo,
+                    10 => self.prefs.shortcuts.hover_crossfade = combo,
+                    11 => self.prefs.shortcuts.hover_cut = combo,
+                    12 => self.prefs.shortcuts.hover_stop_loop = combo,
                     _ => {}
                 }
                 self.shortcut_listening = None;
@@ -7297,7 +7538,7 @@ impl SoundyApp {
             });
             ui.add_space(6.0);
 
-            let entries: [(&str, String); 9] = [
+            let entries: [(&str, String); 13] = [
                 ("Next Scene", self.prefs.shortcuts.next_scene.clone()),
                 ("Previous Scene", self.prefs.shortcuts.prev_scene.clone()),
                 ("Crossfade Next Scene", self.prefs.shortcuts.crossfade_next.clone()),
@@ -7307,7 +7548,19 @@ impl SoundyApp {
                 ("New Scene", self.prefs.shortcuts.new_scene.clone()),
                 ("Import .zip", self.prefs.shortcuts.import_zip.clone()),
                 ("Refresh Library", self.prefs.shortcuts.refresh_library.clone()),
+                ("Hover Pad: Fade In / Out", self.prefs.shortcuts.hover_fade.clone()),
+                ("Hover Pad: Crossfade Into", self.prefs.shortcuts.hover_crossfade.clone()),
+                ("Hover Pad: Cut Into", self.prefs.shortcuts.hover_cut.clone()),
+                ("Hover Pad: Stop / Loop", self.prefs.shortcuts.hover_stop_loop.clone()),
             ];
+            ui.label(
+                RichText::new(
+                    "Hover Pad keys trigger only while hovering a pad. Per-sound hotkeys trigger only when not hovering a pad.",
+                )
+                .size(10.5)
+                .color(pal().dim),
+            );
+            ui.add_space(4.0);
 
             ScrollArea::vertical()
                 .id_salt("shortcuts_scroll")
@@ -7337,6 +7590,10 @@ impl SoundyApp {
                                                 6 => self.prefs.shortcuts.new_scene.clear(),
                                                 7 => self.prefs.shortcuts.import_zip.clear(),
                                                 8 => self.prefs.shortcuts.refresh_library.clear(),
+                                                9 => self.prefs.shortcuts.hover_fade.clear(),
+                                                10 => self.prefs.shortcuts.hover_crossfade.clear(),
+                                                11 => self.prefs.shortcuts.hover_cut.clear(),
+                                                12 => self.prefs.shortcuts.hover_stop_loop.clear(),
                                                 _ => {}
                                             }
                                             self.shortcut_listening = None;
@@ -8259,6 +8516,9 @@ impl eframe::App for SoundyApp {
         self.drain_events();
         self.handle_dropped_files(&ctx);
         self.handle_keyboard(&ctx);
+        self.frame_hovered_pad = None;
+        self.scroll_zone_at_top = false;
+        self.scroll_zone_at_bottom = false;
 
         let before = self.engine.active_count();
         self.engine.tick();
@@ -8405,6 +8665,9 @@ impl eframe::App for SoundyApp {
         self.restore_session_modal(&ctx);
         self.draw_toast(&ctx);
         self.draw_drop_overlay(&ctx);
+        self.handle_scene_scroll_gesture(&ctx);
+        self.draw_scene_swipe_overlay(&ctx);
+        self.hovered_pad_id = self.frame_hovered_pad.take();
         self.flush_state();
         ctx.request_repaint_after(Duration::from_millis(50));
     }
@@ -8433,16 +8696,40 @@ enum SceneContextAction {
     ResetSoundOrder,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverPadAction {
+    Fade,
+    Crossfade,
+    Cut,
+    StopOrLoop,
+}
+
+struct HoverKeyLabels<'a> {
+    fade: &'a str,
+    crossfade: &'a str,
+    cut: &'a str,
+    stop_loop: &'a str,
+}
+
+struct PadCellResult {
+    response: egui::Response,
+    dropped_from: Option<usize>,
+    hovered: bool,
+    hover_action: Option<HoverPadAction>,
+}
+
 enum PadContextAction {
     Play(String),
     PlayLoop(String),
     FadeIn(String, Option<bool>, f32),
     CrossfadeInto(String, f32),
+    CutInto(String),
     FadeOut(String, f32),
     PreviewCue(String),
     Stop(String),
     Rename(Track),
     Edit(Track),
+    AssignHotkey(Track),
     Move(String, i32, Option<bool>),
     ResetOrder,
     ToggleScene(String, String),
@@ -8609,18 +8896,28 @@ fn scene_row(
     }
 }
 
+fn pad_hover_chip(short: &str, key_hint: &str) -> String {
+    let trimmed = key_hint.trim();
+    if !trimmed.is_empty() && trimmed.len() <= 2 {
+        format!("{short}·{trimmed}")
+    } else {
+        short.to_string()
+    }
+}
+
 fn pad_cell(
     ui: &mut Ui,
     pad: &PadView,
     width: f32,
     drag_index: Option<usize>,
-) -> (egui::Response, Option<usize>) {
+    hover_keys: &HoverKeyLabels<'_>,
+) -> PadCellResult {
     let sense = if drag_index.is_some() {
         Sense::click_and_drag()
     } else {
         Sense::click()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 76.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 84.0), sense);
     let mut dropped_from = None;
     if let Some(idx) = drag_index {
         response.dnd_set_drag_payload(PadDrag(idx));
@@ -8631,7 +8928,7 @@ fn pad_cell(
         }
     }
     let dnd_hover = response.dnd_hover_payload::<PadDrag>().is_some();
-    let hovered = response.hovered();
+    let hovered = !dnd_hover && (response.hovered() || ui.rect_contains_pointer(rect));
     let pressed = response.is_pointer_button_down_on();
     let fill = if pad.playing {
         if pressed {
@@ -8682,7 +8979,7 @@ fn pad_cell(
         UiBuilder::new()
             .max_rect(egui::Rect::from_min_max(
                 rect.min + Vec2::new(10.0, 8.0),
-                egui::pos2((rect.right() - name_right_reserve).max(rect.left() + 40.0), rect.bottom() - 22.0),
+                egui::pos2((rect.right() - name_right_reserve).max(rect.left() + 40.0), rect.bottom() - 28.0),
             ))
             .layout(Layout::top_down(Align::LEFT)),
     );
@@ -8711,7 +9008,7 @@ fn pad_cell(
     if let Some(hk) = hk_text {
         let hk_clip = egui::Rect::from_min_max(
             egui::pos2(rect.right() - 52.0, rect.top() + 2.0),
-            rect.right_bottom() - Vec2::new(6.0, 22.0),
+            rect.right_bottom() - Vec2::new(6.0, 28.0),
         );
         ui.painter().with_clip_rect(hk_clip).text(
             egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
@@ -8722,62 +9019,156 @@ fn pad_cell(
         );
     }
 
-    let (foot_text, foot_color) = if pad.armed_stop {
-        ("TAP AGAIN TO STOP".to_string(), RED_SOFT)
+    let mut hover_action = None;
+    if hovered && !matches!(pad.status, PadStatus::Error) {
+        let strip_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 27.0),
+            rect.right_bottom() - Vec2::new(8.0, 5.0),
+        );
+        let btn_gap = 3.0;
+        let btn_w = ((strip_rect.width() - btn_gap * 3.0) / 4.0).max(24.0);
+        let btn_h = 20.0;
+        let mut bar_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(strip_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        bar_ui.spacing_mut().item_spacing.x = btn_gap;
+        bar_ui.set_clip_rect(strip_rect.expand(1.0));
+
+        let fade_lbl = pad_hover_chip("Fade", hover_keys.fade);
+        let fade_tip = if pad.playing {
+            format!("Fade out 2.0s  [Hover key: {}]", hover_keys.fade)
+        } else {
+            format!("Fade in 2.0s  [Hover key: {}]", hover_keys.fade)
+        };
+        let fade_btn = Button::new(RichText::new(fade_lbl).size(9.0).color(pal().text))
+            .fill(pal().btn_bg)
+            .stroke(Stroke::new(1.0, pal().line2))
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(btn_w, btn_h));
+        if bar_ui.add(fade_btn).on_hover_text(fade_tip).clicked() {
+            hover_action = Some(HoverPadAction::Fade);
+        }
+
+        let xfd_lbl = pad_hover_chip("XFd", hover_keys.crossfade);
+        let xfd_btn = Button::new(RichText::new(xfd_lbl).size(9.0).strong().color(pal().amber))
+            .fill(pal().amber_chip_bg)
+            .stroke(Stroke::new(1.0, pal().amber_chip_border))
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(btn_w, btn_h));
+        if bar_ui
+            .add(xfd_btn)
+            .on_hover_text(format!("Crossfade into this sound  [Hover key: {}]", hover_keys.crossfade))
+            .clicked()
+        {
+            hover_action = Some(HoverPadAction::Crossfade);
+        }
+
+        let cut_lbl = pad_hover_chip("Cut", hover_keys.cut);
+        let cut_btn = Button::new(RichText::new(cut_lbl).size(9.0).color(pal().text))
+            .fill(pal().btn_bg)
+            .stroke(Stroke::new(1.0, pal().line2))
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(btn_w, btn_h));
+        if bar_ui
+            .add(cut_btn)
+            .on_hover_text(format!(
+                "Cut into this sound (stops others immediately)  [Hover key: {}]",
+                hover_keys.cut
+            ))
+            .clicked()
+        {
+            hover_action = Some(HoverPadAction::Cut);
+        }
+
+        let sl_short = if pad.playing { "Stop" } else { "Loop" };
+        let sl_lbl = pad_hover_chip(sl_short, hover_keys.stop_loop);
+        let sl_btn = if pad.playing {
+            Button::new(RichText::new(sl_lbl).size(9.0).strong().color(RED_SOFT))
+                .fill(RED_BG_DEEP)
+                .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(btn_w, btn_h))
+        } else {
+            Button::new(RichText::new(sl_lbl).size(9.0).color(pal().text))
+                .fill(pal().btn_bg)
+                .stroke(Stroke::new(1.0, pal().line2))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(btn_w, btn_h))
+        };
+        let sl_tip = if pad.playing {
+            format!("Stop sound  [Hover key: {}]", hover_keys.stop_loop)
+        } else {
+            format!("Play looping  [Hover key: {}]", hover_keys.stop_loop)
+        };
+        if bar_ui.add(sl_btn).on_hover_text(sl_tip).clicked() {
+            hover_action = Some(HoverPadAction::StopOrLoop);
+        }
     } else {
-        match pad.status {
-            PadStatus::Ready => {
-                let mut label = fmt_duration(pad.duration);
-                if pad.defaults.looping {
-                    label.push_str("  LOOP");
+        let (foot_text, foot_color) = if pad.armed_stop {
+            ("TAP AGAIN TO STOP".to_string(), RED_SOFT)
+        } else {
+            match pad.status {
+                PadStatus::Ready => {
+                    let mut label = fmt_duration(pad.duration);
+                    if pad.defaults.looping {
+                        label.push_str("  LOOP");
+                    }
+                    if pad.defaults.delay_secs > 0.05 {
+                        label.push_str(&format!("  +{:.1}s", pad.defaults.delay_secs));
+                    }
+                    match pad.defaults.duck_role {
+                        DuckRole::MusicBed => label.push_str("  BED"),
+                        DuckRole::DuckOthers => label.push_str("  DUCK"),
+                        DuckRole::Normal => {}
+                    }
+                    if (pad.defaults.gain - 1.0).abs() > 0.02 {
+                        label.push_str(&format!("  {}%", (pad.defaults.gain * 100.0).round() as i32));
+                    }
+                    let cat_tag = pad.defaults.category.short_tag();
+                    if !cat_tag.is_empty() {
+                        label.push_str(&format!("  [{cat_tag}]"));
+                    }
+                    (label, pal().dim)
                 }
-                if pad.defaults.delay_secs > 0.05 {
-                    label.push_str(&format!("  +{:.1}s", pad.defaults.delay_secs));
-                }
-                match pad.defaults.duck_role {
-                    DuckRole::MusicBed => label.push_str("  BED"),
-                    DuckRole::DuckOthers => label.push_str("  DUCK"),
-                    DuckRole::Normal => {}
-                }
-                if (pad.defaults.gain - 1.0).abs() > 0.02 {
-                    label.push_str(&format!("  {}%", (pad.defaults.gain * 100.0).round() as i32));
-                }
-                let cat_tag = pad.defaults.category.short_tag();
-                if !cat_tag.is_empty() {
-                    label.push_str(&format!("  [{cat_tag}]"));
-                }
-                (label, pal().dim)
+                PadStatus::Loading => ("loading".to_string(), pal().dim2),
+                PadStatus::Error => ("error".to_string(), Color32::from_rgb(0xff, 0x8a, 0x96)),
             }
-            PadStatus::Loading => ("loading".to_string(), pal().dim2),
-            PadStatus::Error => ("error".to_string(), Color32::from_rgb(0xff, 0x8a, 0x96)),
-        }
-    };
-    let foot_clip = egui::Rect::from_min_max(
-        rect.left_top(),
-        egui::pos2((rect.right() - 22.0).max(rect.left() + 16.0), rect.bottom() - 2.0),
-    );
-    ui.painter().with_clip_rect(foot_clip).text(
-        rect.left_bottom() + Vec2::new(10.0, -8.0),
-        Align2::LEFT_BOTTOM,
-        foot_text,
-        FontId::proportional(9.5),
-        foot_color,
-    );
-    let dot_color = if pad.playing {
-        pal().amber
-    } else {
-        match pad.status {
-            PadStatus::Ready => GREEN,
-            PadStatus::Loading => pal().dim2,
-            PadStatus::Error => RED,
-        }
-    };
-    ui.painter().with_clip_rect(rect.shrink(2.0)).circle_filled(
-        rect.right_bottom() + Vec2::new(-12.0, -13.0),
-        if pad.playing { 4.0 } else { 3.0 },
-        dot_color,
-    );
-    (response, dropped_from)
+        };
+        let foot_clip = egui::Rect::from_min_max(
+            rect.left_top(),
+            egui::pos2((rect.right() - 22.0).max(rect.left() + 16.0), rect.bottom() - 2.0),
+        );
+        ui.painter().with_clip_rect(foot_clip).text(
+            rect.left_bottom() + Vec2::new(10.0, -8.0),
+            Align2::LEFT_BOTTOM,
+            foot_text,
+            FontId::proportional(9.5),
+            foot_color,
+        );
+        let dot_color = if pad.playing {
+            pal().amber
+        } else {
+            match pad.status {
+                PadStatus::Ready => GREEN,
+                PadStatus::Loading => pal().dim2,
+                PadStatus::Error => RED,
+            }
+        };
+        ui.painter().with_clip_rect(rect.shrink(2.0)).circle_filled(
+            rect.right_bottom() + Vec2::new(-12.0, -13.0),
+            if pad.playing { 4.0 } else { 3.0 },
+            dot_color,
+        );
+    }
+
+    PadCellResult {
+        response,
+        dropped_from,
+        hovered,
+        hover_action,
+    }
 }
 
 fn format_key_combo(key: egui::Key, mods: egui::Modifiers) -> Option<String> {

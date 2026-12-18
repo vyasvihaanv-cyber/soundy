@@ -41,6 +41,10 @@ pub struct ShortcutMap {
     pub refresh_library: String,
     pub toggle_live_lock: String,
     pub cue_go: String,
+    pub hover_fade: String,
+    pub hover_crossfade: String,
+    pub hover_cut: String,
+    pub hover_stop_loop: String,
 }
 
 impl Default for ShortcutMap {
@@ -55,6 +59,10 @@ impl Default for ShortcutMap {
             refresh_library: "F5".to_string(),
             toggle_live_lock: "Ctrl+L".to_string(),
             cue_go: "Enter".to_string(),
+            hover_fade: "F".to_string(),
+            hover_crossfade: "X".to_string(),
+            hover_cut: "C".to_string(),
+            hover_stop_loop: "S".to_string(),
         }
     }
 }
@@ -372,4 +380,24 @@ fn prefs_path() -> Option<PathBuf> {
         }
     }
     Some(PathBuf::from(".soundy-desktop.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShortcutMap;
+
+    #[test]
+    fn shortcut_map_has_hover_action_defaults_and_deserializes_legacy_json() {
+        let def = ShortcutMap::default();
+        assert_eq!(def.hover_fade, "F");
+        assert_eq!(def.hover_crossfade, "X");
+        assert_eq!(def.hover_cut, "C");
+        assert_eq!(def.hover_stop_loop, "S");
+
+        let legacy: ShortcutMap =
+            serde_json::from_str(r#"{"next_scene":"N","panic":"Escape"}"#).unwrap();
+        assert_eq!(legacy.next_scene, "N");
+        assert_eq!(legacy.hover_crossfade, "X");
+        assert_eq!(legacy.hover_fade, "F");
+    }
 }
