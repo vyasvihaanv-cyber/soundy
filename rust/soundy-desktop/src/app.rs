@@ -136,6 +136,7 @@ impl UiPalette {
 
 std::thread_local! {
     static UI_PAL: std::cell::Cell<UiPalette> = const { std::cell::Cell::new(UiPalette::DEFAULT) };
+    static ANIM_PREFS: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((true, 1.0)) };
 }
 
 fn pal() -> UiPalette {
@@ -145,6 +146,78 @@ fn pal() -> UiPalette {
 fn set_ui_palette(theme_pal: &ThemePalette) {
     let next = UiPalette::from_theme(theme_pal);
     UI_PAL.with(|cell| cell.set(next));
+}
+
+fn set_anim_prefs(enabled: bool, speed: f32) {
+    ANIM_PREFS.with(|cell| cell.set((enabled, speed.clamp(0.4, 2.5))));
+}
+
+fn anim_t(ctx: &egui::Context, id: egui::Id, value: bool, base_secs: f32) -> f32 {
+    let (enabled, speed) = ANIM_PREFS.with(|c| c.get());
+    if !enabled {
+        return if value { 1.0 } else { 0.0 };
+    }
+    let dur = (base_secs / speed).clamp(0.03, 0.55);
+    ctx.animate_bool_with_time(id, value, dur)
+}
+
+fn anim_f(ctx: &egui::Context, id: egui::Id, value: f32, base_secs: f32) -> f32 {
+    let (enabled, speed) = ANIM_PREFS.with(|c| c.get());
+    if !enabled {
+        return value;
+    }
+    let dur = (base_secs / speed).clamp(0.03, 0.55);
+    ctx.animate_value_with_time(id, value, dur)
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return a;
+    }
+    if t >= 0.999 {
+        return b;
+    }
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) + ((y as f32) - (x as f32)) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    General,
+    Audio,
+    Appearance,
+    Shortcuts,
+    Access,
+    Midi,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 6] = [
+        SettingsTab::General,
+        SettingsTab::Audio,
+        SettingsTab::Appearance,
+        SettingsTab::Shortcuts,
+        SettingsTab::Access,
+        SettingsTab::Midi,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "General & Safety",
+            SettingsTab::Audio => "Audio & Fades",
+            SettingsTab::Appearance => "Themes & Motion",
+            SettingsTab::Shortcuts => "Shortcuts",
+            SettingsTab::Access => "Access & Phone",
+            SettingsTab::Midi => "MIDI",
+        }
+    }
 }
 const RED: Color32 = c32(theme::RED);
 const RED_SOFT: Color32 = c32(theme::RED_SOFT);
@@ -382,6 +455,9 @@ pub struct SoundyApp {
     last_session_snap: Instant,
     applied_theme: Option<ThemeConfig>,
     themes_open: bool,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    settings_devices: Vec<String>,
     hovered_pad_id: Option<String>,
     frame_hovered_pad: Option<String>,
     scene_swipe_pull: f32,
@@ -505,6 +581,9 @@ impl SoundyApp {
             last_session_snap: now,
             applied_theme: None,
             themes_open: false,
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            settings_devices: Vec::new(),
             hovered_pad_id: None,
             frame_hovered_pad: None,
             scene_swipe_pull: 0.0,
@@ -1882,6 +1961,14 @@ impl SoundyApp {
         });
     }
 
+    fn open_settings(&mut self, tab: SettingsTab) {
+        if self.settings_devices.is_empty() || tab == SettingsTab::Audio {
+            self.settings_devices = list_output_devices();
+        }
+        self.settings_tab = tab;
+        self.settings_open = true;
+    }
+
     fn export_show_pack(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Soundy Show Pack (.zip)", &["zip"])
@@ -2421,6 +2508,7 @@ impl SoundyApp {
             || self.midi_modal_open
             || self.midi_guide_open
             || self.themes_open
+            || self.settings_open
             || self.restore_session.is_some()
     }
 
@@ -2462,6 +2550,10 @@ impl SoundyApp {
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         if self.any_modal_open() || ctx.memory(|memory| memory.focused().is_some()) {
+            return;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Comma)) {
+            self.open_settings(SettingsTab::General);
             return;
         }
         let pressed_combos = ctx.input(|input| {
@@ -2598,11 +2690,11 @@ impl SoundyApp {
     }
 
     fn handle_scene_scroll_gesture(&mut self, ctx: &egui::Context) {
-        const THRESHOLD: f32 = 160.0;
-        if self.any_modal_open() || self.scenes.is_empty() {
+        if !self.prefs.scroll_scene_swipe || self.any_modal_open() || self.scenes.is_empty() {
             self.scene_swipe_pull = 0.0;
             return;
         }
+        let threshold = self.prefs.scroll_swipe_threshold.clamp(80.0, 320.0);
         if let Some(until) = self.scene_swipe_cooldown {
             if Instant::now() < until {
                 self.scene_swipe_pull = 0.0;
@@ -2612,7 +2704,7 @@ impl SoundyApp {
         }
         let delta_y = ctx.input(|i| i.smooth_scroll_delta.y);
         if delta_y.abs() > 0.25 {
-            // In egui raw_scroll_delta.y < 0 means scrolling down; > 0 means scrolling up.
+            // In egui smooth_scroll_delta.y < 0 means scrolling down; > 0 means scrolling up.
             if delta_y < 0.0 && self.scroll_zone_at_bottom {
                 if self.scene_swipe_pull < 0.0 {
                     self.scene_swipe_pull = 0.0;
@@ -2638,12 +2730,12 @@ impl SoundyApp {
             }
         }
 
-        if self.scene_swipe_pull >= THRESHOLD {
+        if self.scene_swipe_pull >= threshold {
             self.scene_swipe_pull = 0.0;
             self.scene_swipe_last_scroll = None;
             self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(450));
             self.next_scene();
-        } else if self.scene_swipe_pull <= -THRESHOLD {
+        } else if self.scene_swipe_pull <= -threshold {
             self.scene_swipe_pull = 0.0;
             self.scene_swipe_last_scroll = None;
             self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(450));
@@ -2652,13 +2744,20 @@ impl SoundyApp {
     }
 
     fn draw_scene_swipe_overlay(&self, ctx: &egui::Context) {
-        const THRESHOLD: f32 = 160.0;
+        let threshold = self.prefs.scroll_swipe_threshold.clamp(80.0, 320.0);
         let pull = self.scene_swipe_pull;
-        if pull.abs() < 18.0 || self.scenes.is_empty() {
+        let active = self.prefs.scroll_scene_swipe && pull.abs() >= 18.0 && !self.scenes.is_empty();
+        let alpha = anim_t(ctx, egui::Id::unique("scene_swipe_vis"), active, 0.12);
+        if alpha <= 0.01 {
             return;
         }
-        let next = pull > 0.0;
-        let progress = (pull.abs() / THRESHOLD).clamp(0.0, 1.0);
+        let next = pull >= 0.0;
+        let raw_progress = if active {
+            (pull.abs() / threshold).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let progress = anim_f(ctx, egui::Id::unique("scene_swipe_prog"), raw_progress, 0.08);
         let pct = (progress * 100.0).round() as i32;
         let label = if next {
             match self.next_scene_target() {
@@ -2672,9 +2771,9 @@ impl SoundyApp {
             }
         };
         let (align, offset) = if next {
-            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0))
+            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0 + (1.0 - alpha) * 10.0))
         } else {
-            (Align2::CENTER_TOP, Vec2::new(0.0, 128.0))
+            (Align2::CENTER_TOP, Vec2::new(0.0, 128.0 - (1.0 - alpha) * 10.0))
         };
         egui::Area::new(egui::Id::unique("scene_swipe_overlay"))
             .order(egui::Order::Foreground)
@@ -2682,24 +2781,24 @@ impl SoundyApp {
             .interactable(false)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(pal().panel2)
-                    .stroke(Stroke::new(1.5, pal().amber))
+                    .fill(pal().panel2.gamma_multiply(alpha))
+                    .stroke(Stroke::new(1.5, pal().amber.gamma_multiply(alpha)))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
                         ui.set_width(300.0);
-                        ui.label(RichText::new(label).size(11.5).strong().color(pal().text));
+                        ui.label(RichText::new(label).size(11.5).strong().color(pal().text.gamma_multiply(alpha)));
                         ui.add_space(4.0);
                         let (bar_rect, _) =
                             ui.allocate_exact_size(Vec2::new(272.0, 5.0), Sense::hover());
                         ui.painter()
-                            .rect_filled(bar_rect, CornerRadius::same(3), pal().input_bg);
+                            .rect_filled(bar_rect, CornerRadius::same(3), pal().input_bg.gamma_multiply(alpha));
                         let fill_rect = egui::Rect::from_min_size(
                             bar_rect.min,
                             Vec2::new(bar_rect.width() * progress, bar_rect.height()),
                         );
                         ui.painter()
-                            .rect_filled(fill_rect, CornerRadius::same(3), pal().amber);
+                            .rect_filled(fill_rect, CornerRadius::same(3), pal().amber.gamma_multiply(alpha));
                     });
             });
     }
@@ -2985,6 +3084,47 @@ impl SoundyApp {
                 }
             });
 
+            ui.menu_button("Settings", |ui| {
+                if ui.button("All Settings...   Ctrl+,").clicked() {
+                    self.open_settings(SettingsTab::General);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("General & Live Safety...").clicked() {
+                    self.open_settings(SettingsTab::General);
+                    ui.close();
+                }
+                if ui.button("Audio Devices & Fades...").clicked() {
+                    self.open_settings(SettingsTab::Audio);
+                    ui.close();
+                }
+                if ui.button("Themes, Colors & Animations...").clicked() {
+                    self.open_settings(SettingsTab::Appearance);
+                    ui.close();
+                }
+                if ui.button("Keyboard Shortcuts...").clicked() {
+                    self.open_settings(SettingsTab::Shortcuts);
+                    ui.close();
+                }
+                if ui.button("Phone Access & Connections...").clicked() {
+                    self.open_settings(SettingsTab::Access);
+                    ui.close();
+                }
+                if ui.button("MIDI Control...").clicked() {
+                    self.open_settings(SettingsTab::Midi);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.prefs.smooth_animations, "Smooth Animations")
+                    .changed()
+                {
+                    if self.persist_prefs {
+                        self.prefs.save();
+                    }
+                }
+            });
+
             if ui.available_width() > 360.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
@@ -3104,6 +3244,9 @@ impl SoundyApp {
             }
             if ui.add(small_button("Themes")).clicked() {
                 self.themes_open = true;
+            }
+            if ui.add(small_button("Settings")).clicked() {
+                self.open_settings(SettingsTab::General);
             }
 
             let lock_btn = Button::new(
@@ -3237,14 +3380,14 @@ impl SoundyApp {
         let dot_color = if self.connected { GREEN } else { pal().amber };
         if self
             .go_flash
-            .map(|at| at.elapsed() > Duration::from_millis(360))
+            .map(|at| at.elapsed() > Duration::from_millis(500))
             .unwrap_or(false)
         {
             self.go_flash = None;
         }
         let flash = self
             .go_flash
-            .map(|at| (at.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0));
+            .map(|at| (at.elapsed().as_secs_f32() / 0.50).clamp(0.0, 1.0));
 
         ui.horizontal_wrapped(|ui| {
             ui.set_row_height(48.0);
@@ -3261,22 +3404,28 @@ impl SoundyApp {
             ui.add_space(6.0);
 
             let (go_rect, go_resp) = ui.allocate_exact_size(Vec2::new(144.0, 46.0), Sense::click());
-            let go_fill = if go_resp.is_pointer_button_down_on() {
-                pal().amber_down
-            } else if go_resp.hovered() {
-                pal().amber_hover
-            } else {
-                pal().amber
-            };
+            let go_hover_t = anim_t(ui.ctx(), egui::Id::unique("go_btn_hover"), go_resp.hovered(), 0.11);
+            let go_down_t = anim_t(
+                ui.ctx(),
+                egui::Id::unique("go_btn_down"),
+                go_resp.is_pointer_button_down_on(),
+                0.06,
+            );
+            let go_fill = lerp_color(
+                lerp_color(pal().amber, pal().amber_hover, go_hover_t),
+                pal().amber_down,
+                go_down_t,
+            );
             let painter = ui.painter();
             painter.rect_filled(go_rect, CornerRadius::same(theme::RADIUS_CARD), go_fill);
             if let Some(progress) = flash {
-                let spread = 2.0 + progress * 10.0;
-                let alpha = ((1.0 - progress) * 120.0) as u8;
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                let spread = 2.0 + eased * 12.0;
+                let alpha = (1.0 - eased).clamp(0.0, 1.0);
                 painter.rect_stroke(
                     go_rect.expand(spread),
                     CornerRadius::same(theme::RADIUS_PANEL),
-                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 180, 84, alpha)),
+                    Stroke::new(1.5, pal().amber.gamma_multiply(alpha * 0.75)),
                     StrokeKind::Inside,
                 );
             }
@@ -7474,10 +7623,7 @@ impl SoundyApp {
         self.cue_editor = Some(state);
     }
 
-    fn shortcuts_modal(&mut self, ctx: &egui::Context) {
-        if !self.shortcuts_open {
-            return;
-        }
+    fn render_shortcuts_controls(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         if let Some(slot_idx) = self.shortcut_listening {
             let captured = ctx.input(|input| {
                 for ev in &input.events {
@@ -7520,6 +7666,85 @@ impl SoundyApp {
             }
         }
 
+        let entries: [(&str, String); 13] = [
+            ("Next Scene", self.prefs.shortcuts.next_scene.clone()),
+            ("Previous Scene", self.prefs.shortcuts.prev_scene.clone()),
+            ("Crossfade Next Scene", self.prefs.shortcuts.crossfade_next.clone()),
+            ("Panic (Fade Out All)", self.prefs.shortcuts.panic.clone()),
+            ("Go Next Script Cue (when open)", self.prefs.shortcuts.cue_go.clone()),
+            ("Toggle Live Lock", self.prefs.shortcuts.toggle_live_lock.clone()),
+            ("New Scene", self.prefs.shortcuts.new_scene.clone()),
+            ("Import .zip", self.prefs.shortcuts.import_zip.clone()),
+            ("Refresh Library", self.prefs.shortcuts.refresh_library.clone()),
+            ("Hover Pad: Fade In / Out", self.prefs.shortcuts.hover_fade.clone()),
+            ("Hover Pad: Crossfade Into", self.prefs.shortcuts.hover_crossfade.clone()),
+            ("Hover Pad: Cut Into", self.prefs.shortcuts.hover_cut.clone()),
+            ("Hover Pad: Stop / Loop", self.prefs.shortcuts.hover_stop_loop.clone()),
+        ];
+        ui.label(
+            RichText::new(
+                "Hover Pad keys trigger only while hovering a pad. Per-sound hotkeys trigger only when not hovering a pad.",
+            )
+            .size(10.5)
+            .color(pal().dim),
+        );
+        ui.add_space(6.0);
+
+        for (idx, (label, binding)) in entries.into_iter().enumerate() {
+            let is_listening = self.shortcut_listening == Some(idx);
+            Frame::new()
+                .fill(pal().panel2)
+                .stroke(Stroke::new(1.0, if is_listening { pal().amber } else { pal().line }))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).size(11.5).color(pal().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(small_button("Clear")).clicked() {
+                                match idx {
+                                    0 => self.prefs.shortcuts.next_scene.clear(),
+                                    1 => self.prefs.shortcuts.prev_scene.clear(),
+                                    2 => self.prefs.shortcuts.crossfade_next.clear(),
+                                    3 => self.prefs.shortcuts.panic.clear(),
+                                    4 => self.prefs.shortcuts.cue_go.clear(),
+                                    5 => self.prefs.shortcuts.toggle_live_lock.clear(),
+                                    6 => self.prefs.shortcuts.new_scene.clear(),
+                                    7 => self.prefs.shortcuts.import_zip.clear(),
+                                    8 => self.prefs.shortcuts.refresh_library.clear(),
+                                    9 => self.prefs.shortcuts.hover_fade.clear(),
+                                    10 => self.prefs.shortcuts.hover_crossfade.clear(),
+                                    11 => self.prefs.shortcuts.hover_cut.clear(),
+                                    12 => self.prefs.shortcuts.hover_stop_loop.clear(),
+                                    _ => {}
+                                }
+                                self.shortcut_listening = None;
+                                if self.persist_prefs {
+                                    self.prefs.save();
+                                }
+                            }
+                            let btn_lbl = if is_listening {
+                                "Press keys...".to_string()
+                            } else if binding.is_empty() {
+                                "Unbound".to_string()
+                            } else {
+                                binding
+                            };
+                            if ui.add(small_button(&btn_lbl)).clicked() {
+                                self.shortcut_listening = if is_listening { None } else { Some(idx) };
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn shortcuts_modal(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_open {
+            return;
+        }
         let mut close = false;
         let mut reset_defaults = false;
         let (modal_w, modal_h) = modal_bounds(ctx, 500.0);
@@ -7538,84 +7763,12 @@ impl SoundyApp {
             });
             ui.add_space(6.0);
 
-            let entries: [(&str, String); 13] = [
-                ("Next Scene", self.prefs.shortcuts.next_scene.clone()),
-                ("Previous Scene", self.prefs.shortcuts.prev_scene.clone()),
-                ("Crossfade Next Scene", self.prefs.shortcuts.crossfade_next.clone()),
-                ("Panic (Fade Out All)", self.prefs.shortcuts.panic.clone()),
-                ("Go Next Script Cue (when open)", self.prefs.shortcuts.cue_go.clone()),
-                ("Toggle Live Lock", self.prefs.shortcuts.toggle_live_lock.clone()),
-                ("New Scene", self.prefs.shortcuts.new_scene.clone()),
-                ("Import .zip", self.prefs.shortcuts.import_zip.clone()),
-                ("Refresh Library", self.prefs.shortcuts.refresh_library.clone()),
-                ("Hover Pad: Fade In / Out", self.prefs.shortcuts.hover_fade.clone()),
-                ("Hover Pad: Crossfade Into", self.prefs.shortcuts.hover_crossfade.clone()),
-                ("Hover Pad: Cut Into", self.prefs.shortcuts.hover_cut.clone()),
-                ("Hover Pad: Stop / Loop", self.prefs.shortcuts.hover_stop_loop.clone()),
-            ];
-            ui.label(
-                RichText::new(
-                    "Hover Pad keys trigger only while hovering a pad. Per-sound hotkeys trigger only when not hovering a pad.",
-                )
-                .size(10.5)
-                .color(pal().dim),
-            );
-            ui.add_space(4.0);
-
             ScrollArea::vertical()
                 .id_salt("shortcuts_scroll")
                 .max_height((modal_h - 90.0).max(160.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (idx, (label, binding)) in entries.into_iter().enumerate() {
-                        let is_listening = self.shortcut_listening == Some(idx);
-                        Frame::new()
-                            .fill(pal().panel2)
-                            .stroke(Stroke::new(1.0, if is_listening { pal().amber } else { pal().line }))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(label).size(11.5).color(pal().text));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.add(small_button("Clear")).clicked() {
-                                            match idx {
-                                                0 => self.prefs.shortcuts.next_scene.clear(),
-                                                1 => self.prefs.shortcuts.prev_scene.clear(),
-                                                2 => self.prefs.shortcuts.crossfade_next.clear(),
-                                                3 => self.prefs.shortcuts.panic.clear(),
-                                                4 => self.prefs.shortcuts.cue_go.clear(),
-                                                5 => self.prefs.shortcuts.toggle_live_lock.clear(),
-                                                6 => self.prefs.shortcuts.new_scene.clear(),
-                                                7 => self.prefs.shortcuts.import_zip.clear(),
-                                                8 => self.prefs.shortcuts.refresh_library.clear(),
-                                                9 => self.prefs.shortcuts.hover_fade.clear(),
-                                                10 => self.prefs.shortcuts.hover_crossfade.clear(),
-                                                11 => self.prefs.shortcuts.hover_cut.clear(),
-                                                12 => self.prefs.shortcuts.hover_stop_loop.clear(),
-                                                _ => {}
-                                            }
-                                            self.shortcut_listening = None;
-                                            if self.persist_prefs {
-                                                self.prefs.save();
-                                            }
-                                        }
-                                        let btn_lbl = if is_listening {
-                                            "Press keys...".to_string()
-                                        } else if binding.is_empty() {
-                                            "Unbound".to_string()
-                                        } else {
-                                            binding
-                                        };
-                                        if ui.add(small_button(&btn_lbl)).clicked() {
-                                            self.shortcut_listening = if is_listening { None } else { Some(idx) };
-                                        }
-                                    });
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
+                    self.render_shortcuts_controls(ui, ctx);
                 });
 
             ui.add_space(8.0);
@@ -8086,13 +8239,212 @@ impl SoundyApp {
         }
     }
 
+    fn render_theme_studio_controls(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        ui.label(RichText::new("Stage Presets").size(12.0).strong().color(pal().text));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for preset in ThemePreset::ALL {
+                let active = self.prefs.theme_preset == preset;
+                let [ar, ag, ab] = preset.default_accent();
+                let swatch = Color32::from_rgb(ar, ag, ab);
+                let [br, bg_c, bb] = preset.default_bg();
+                let btn_fill = if active { pal().amber_chip_bg } else { pal().btn_bg };
+                let btn_stroke = if active {
+                    Stroke::new(1.5, pal().amber)
+                } else {
+                    Stroke::new(1.0, pal().line2)
+                };
+                let resp = ui.add(
+                    Button::new(RichText::new(preset.label()).size(11.5).color(pal().text))
+                        .fill(btn_fill)
+                        .stroke(btn_stroke)
+                        .min_size(Vec2::new(148.0, 30.0)),
+                );
+                let rect = resp.rect;
+                let dot_center = egui::pos2(rect.left() + 10.0, rect.center().y);
+                ui.painter().circle_filled(dot_center, 4.5, swatch);
+                ui.painter().circle_stroke(
+                    dot_center,
+                    5.5,
+                    Stroke::new(1.0, Color32::from_rgb(br, bg_c, bb)),
+                );
+                if resp.clicked() {
+                    self.prefs.theme_preset = preset;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Custom Color Overrides")
+                .size(12.0)
+                .strong()
+                .color(pal().text),
+        );
+        ui.add_space(6.0);
+
+        let preset = self.prefs.theme_preset;
+        let mut use_accent = self.prefs.custom_accent.is_some();
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut use_accent, "Custom Accent").changed() {
+                self.prefs.custom_accent = if use_accent {
+                    Some(preset.default_accent())
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            let mut rgb = self.prefs.custom_accent.unwrap_or_else(|| preset.default_accent());
+            ui.add_enabled_ui(use_accent, |ui| {
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    self.prefs.custom_accent = Some(rgb);
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal().dim),
+                );
+            });
+        });
+
+        let mut use_bg = self.prefs.custom_bg.is_some();
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut use_bg, "Custom Background").changed() {
+                self.prefs.custom_bg = if use_bg {
+                    Some(preset.default_bg())
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            let mut rgb = self.prefs.custom_bg.unwrap_or_else(|| preset.default_bg());
+            ui.add_enabled_ui(use_bg, |ui| {
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    self.prefs.custom_bg = Some(rgb);
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal().dim),
+                );
+            });
+        });
+
+        let mut use_panel = self.prefs.custom_panel.is_some();
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut use_panel, "Custom Panel Surface").changed() {
+                self.prefs.custom_panel = if use_panel {
+                    Some(preset.default_panel())
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            let mut rgb = self.prefs.custom_panel.unwrap_or_else(|| preset.default_panel());
+            ui.add_enabled_ui(use_panel, |ui| {
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    self.prefs.custom_panel = Some(rgb);
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal().dim),
+                );
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Motion & UI Animations")
+                .size(12.0)
+                .strong()
+                .color(pal().text),
+        );
+        ui.add_space(4.0);
+        if ui
+            .checkbox(
+                &mut self.prefs.smooth_animations,
+                "Smooth UI animations (hover transitions, active glow, meters, overlays)",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.add_enabled_ui(self.prefs.smooth_animations, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Animation speed").size(11.0).color(pal().dim));
+                if ui
+                    .add(
+                        Slider::new(&mut self.prefs.animation_speed, 0.5..=2.0)
+                            .suffix("x")
+                            .fixed_decimals(2),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        Frame::new()
+            .fill(pal().panel2)
+            .stroke(Stroke::new(1.0, pal().amber_row_border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Live Preview Card")
+                            .size(12.0)
+                            .strong()
+                            .color(pal().text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let _ = ui.add(
+                            Button::new(
+                                RichText::new("Playing")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(pal().amber_dark),
+                            )
+                            .fill(pal().amber),
+                        );
+                        let _ = ui.add(small_button("Standby"));
+                    });
+                });
+                ui.label(
+                    RichText::new(if pal().is_light {
+                        "Light / Daylight readability mode active"
+                    } else {
+                        "Dark stage mode active"
+                    })
+                    .size(10.5)
+                    .color(pal().dim),
+                );
+            });
+        changed
+    }
+
     fn themes_modal(&mut self, ctx: &egui::Context) {
         if !self.themes_open {
             return;
         }
         let mut close = false;
         let mut changed = false;
-        let (modal_w, modal_h) = modal_bounds(ctx, 520.0);
+        let (modal_w, modal_h) = modal_bounds(ctx, 540.0);
         let modal = egui::Modal::new(egui::Id::unique("themes_studio_modal")).show(ctx, |ui| {
             ui.set_width(modal_w);
             ui.set_max_height(modal_h);
@@ -8125,165 +8477,9 @@ impl SoundyApp {
             ScrollArea::vertical()
                 .max_height((modal_h - 110.0).max(200.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Stage Presets").size(12.0).strong().color(pal().text));
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for preset in ThemePreset::ALL {
-                            let active = self.prefs.theme_preset == preset;
-                            let [ar, ag, ab] = preset.default_accent();
-                            let swatch = Color32::from_rgb(ar, ag, ab);
-                            let [br, bg_c, bb] = preset.default_bg();
-                            let btn_fill = if active { pal().amber_chip_bg } else { pal().btn_bg };
-                            let btn_stroke = if active {
-                                Stroke::new(1.5, pal().amber)
-                            } else {
-                                Stroke::new(1.0, pal().line2)
-                            };
-                            let resp = ui.add(
-                                Button::new(RichText::new(preset.label()).size(11.5).color(pal().text))
-                                    .fill(btn_fill)
-                                    .stroke(btn_stroke)
-                                    .min_size(Vec2::new(148.0, 30.0)),
-                            );
-                            let rect = resp.rect;
-                            let dot_center = egui::pos2(rect.left() + 10.0, rect.center().y);
-                            ui.painter().circle_filled(dot_center, 4.5, swatch);
-                            ui.painter().circle_stroke(
-                                dot_center,
-                                5.5,
-                                Stroke::new(1.0, Color32::from_rgb(br, bg_c, bb)),
-                            );
-                            if resp.clicked() {
-                                self.prefs.theme_preset = preset;
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Custom Color Overrides")
-                            .size(12.0)
-                            .strong()
-                            .color(pal().text),
-                    );
-                    ui.add_space(6.0);
-
-                    let preset = self.prefs.theme_preset;
-                    let mut use_accent = self.prefs.custom_accent.is_some();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut use_accent, "Custom Accent").changed() {
-                            self.prefs.custom_accent = if use_accent {
-                                Some(preset.default_accent())
-                            } else {
-                                None
-                            };
-                            changed = true;
-                        }
-                        let mut rgb = self.prefs.custom_accent.unwrap_or_else(|| preset.default_accent());
-                        ui.add_enabled_ui(use_accent, |ui| {
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                self.prefs.custom_accent = Some(rgb);
-                                changed = true;
-                            }
-                            ui.label(
-                                RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(pal().dim),
-                            );
-                        });
-                    });
-
-                    let mut use_bg = self.prefs.custom_bg.is_some();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut use_bg, "Custom Background").changed() {
-                            self.prefs.custom_bg = if use_bg {
-                                Some(preset.default_bg())
-                            } else {
-                                None
-                            };
-                            changed = true;
-                        }
-                        let mut rgb = self.prefs.custom_bg.unwrap_or_else(|| preset.default_bg());
-                        ui.add_enabled_ui(use_bg, |ui| {
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                self.prefs.custom_bg = Some(rgb);
-                                changed = true;
-                            }
-                            ui.label(
-                                RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(pal().dim),
-                            );
-                        });
-                    });
-
-                    let mut use_panel = self.prefs.custom_panel.is_some();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut use_panel, "Custom Panel Surface").changed() {
-                            self.prefs.custom_panel = if use_panel {
-                                Some(preset.default_panel())
-                            } else {
-                                None
-                            };
-                            changed = true;
-                        }
-                        let mut rgb = self.prefs.custom_panel.unwrap_or_else(|| preset.default_panel());
-                        ui.add_enabled_ui(use_panel, |ui| {
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                self.prefs.custom_panel = Some(rgb);
-                                changed = true;
-                            }
-                            ui.label(
-                                RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(pal().dim),
-                            );
-                        });
-                    });
-
-                    ui.add_space(10.0);
-                    Frame::new()
-                        .fill(pal().panel2)
-                        .stroke(Stroke::new(1.0, pal().amber_row_border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Live Preview Card")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(pal().text),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let _ = ui.add(
-                                        Button::new(
-                                            RichText::new("Playing")
-                                                .size(10.5)
-                                                .strong()
-                                                .color(pal().amber_dark),
-                                        )
-                                        .fill(pal().amber),
-                                    );
-                                    let _ = ui.add(small_button("Standby"));
-                                });
-                            });
-                            ui.label(
-                                RichText::new(if pal().is_light {
-                                    "Light / Daylight readability mode active"
-                                } else {
-                                    "Dark stage mode active"
-                                })
-                                .size(10.5)
-                                .color(pal().dim),
-                            );
-                        });
+                    if self.render_theme_studio_controls(ui) {
+                        changed = true;
+                    }
                 });
 
             ui.add_space(8.0);
@@ -8311,6 +8507,501 @@ impl SoundyApp {
         }
         if close || modal.should_close() {
             self.themes_open = false;
+        }
+    }
+
+    fn settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut close = false;
+        let mut save_prefs = false;
+        let mut request_state = false;
+        let mut open_pick_folder = false;
+        let mut open_usb_after = false;
+        let mut open_bt_after = false;
+        let mut open_pair_after = false;
+        let mut open_midi_learn_after = false;
+        let mut open_midi_guide_after = false;
+        let mut open_diag_after = false;
+        let mut open_update_after = false;
+        let (modal_w, modal_h) = modal_bounds(ctx, 680.0);
+        let modal = egui::Modal::new(egui::Id::unique("unified_settings_modal")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.set_max_height(modal_h);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Settings")
+                        .size(16.5)
+                        .strong()
+                        .color(pal().amber),
+                );
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(10.5)
+                        .color(pal().dim2),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Done")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                for tab in SettingsTab::ALL {
+                    let selected = self.settings_tab == tab;
+                    let sel_t = anim_t(ui.ctx(), egui::Id::unique(("settings_tab", tab.label())), selected, 0.14);
+                    let fill = lerp_color(pal().btn_bg, pal().amber_chip_bg, sel_t);
+                    let stroke = lerp_color(pal().line2, pal().amber, sel_t);
+                    let txt_col = lerp_color(pal().text, pal().amber, sel_t);
+                    let btn = Button::new(RichText::new(tab.label()).size(11.5).strong().color(txt_col))
+                        .fill(fill)
+                        .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, stroke))
+                        .min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(btn).clicked() {
+                        self.settings_tab = tab;
+                        if tab == SettingsTab::Audio && self.settings_devices.is_empty() {
+                            self.settings_devices = list_output_devices();
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ScrollArea::vertical()
+                .id_salt("settings_body_scroll")
+                .max_height((modal_h - 132.0).max(200.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.settings_tab {
+                    SettingsTab::General => {
+                        ui.label(RichText::new("Show Library & Venue Profile").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        let cur_dir = self
+                            .info
+                            .as_ref()
+                            .map(|i| i.library_dir.clone())
+                            .unwrap_or_else(|| "Not loaded yet".to_string());
+                        Frame::new()
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(Label::new(RichText::new(&cur_dir).size(11.0).color(pal().dim)).wrap());
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.add(small_button("Switch Show Folder...")).clicked() {
+                                        open_pick_folder = true;
+                                    }
+                                    if ui.add(small_button("Open Library Folder")).clicked() {
+                                        self.net.reveal();
+                                    }
+                                    if ui.add(small_button("Refresh Library")).clicked() {
+                                        self.net.refresh_library();
+                                        self.show_toast("Refreshing library...", false);
+                                    }
+                                    if let Some(info) = &self.info {
+                                        let path = info.library_dir.clone();
+                                        if ui.add(small_button("Save Venue Profile")).clicked() {
+                                            let name = PathBuf::from(&path)
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| "Venue".to_string());
+                                            self.prefs.save_current_venue_profile(name, path);
+                                            save_prefs = true;
+                                            self.show_toast("Saved library, audio & theme to Venue Profile", false);
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Live Show Safety & Controls").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.live_lock,
+                                "Live Lock (prevent editing, deleting, or drag-reordering during show)",
+                            )
+                            .changed()
+                        {
+                            save_prefs = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.double_tap_stop,
+                                "Double-tap guard (require second tap within 2s to stop a playing sound)",
+                            )
+                            .changed()
+                        {
+                            save_prefs = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.prefs.minimize_to_tray, "Minimize to system tray on window close")
+                            .changed()
+                        {
+                            save_prefs = true;
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Trackpad / Scroll Scene Navigation").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.scroll_scene_swipe,
+                                "Scroll past top/bottom of Scenes or Pads list to switch Prev / Next Scene",
+                            )
+                            .changed()
+                        {
+                            save_prefs = true;
+                        }
+                        ui.add_enabled_ui(self.prefs.scroll_scene_swipe, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Scroll pull distance").size(11.0).color(pal().dim));
+                                if ui
+                                    .add(
+                                        Slider::new(&mut self.prefs.scroll_swipe_threshold, 80.0..=320.0)
+                                            .suffix(" pt")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    save_prefs = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Updates").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(small_button("Check for Updates...")).clicked() {
+                                open_update_after = true;
+                            }
+                            if let Some(check) = &self.update_info {
+                                let txt = if check.update_available {
+                                    format!("Update available: v{}", check.latest_version)
+                                } else {
+                                    format!("Up to date (v{})", env!("CARGO_PKG_VERSION"))
+                                };
+                                ui.label(
+                                    RichText::new(txt)
+                                        .size(11.0)
+                                        .color(if check.update_available { GREEN } else { pal().dim }),
+                                );
+                            }
+                        });
+                    }
+                    SettingsTab::Audio => {
+                        let main_rate = self.engine.telemetry.main_sample_rate;
+                        let main_ch = self.engine.telemetry.main_channels;
+                        let cue_rate = self.engine.telemetry.cue_sample_rate;
+                        let cue_ch = self.engine.telemetry.cue_channels;
+                        let mut devices_changed = false;
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Audio Routing & Output Devices").size(12.0).strong().color(pal().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_button("Refresh Devices")).clicked() {
+                                    self.settings_devices = list_output_devices();
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Main Show Output").size(11.0).strong().color(pal().dim));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_button("Test Main")).clicked() {
+                                    if self.engine.play_test_chime(false) {
+                                        self.show_toast("Played test chime on Main Out", false);
+                                    } else {
+                                        self.show_toast("Main audio device unavailable", true);
+                                    }
+                                }
+                                if main_rate > 0 {
+                                    ui.label(RichText::new(format!("{main_rate} Hz  {main_ch} ch")).size(10.0).color(pal().dim2));
+                                }
+                            });
+                        });
+                        let prev_main = self.prefs.main_device.clone();
+                        let main_label = self.prefs.main_device.as_deref().unwrap_or("System Default Output");
+                        egui::ComboBox::from_id_salt("settings_main_output")
+                            .selected_text(main_label)
+                            .width(ui.available_width().max(180.0))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.prefs.main_device, None, "System Default Output");
+                                for dev in &self.settings_devices {
+                                    ui.selectable_value(&mut self.prefs.main_device, Some(dev.clone()), dev);
+                                }
+                            });
+                        if self.prefs.main_device != prev_main {
+                            devices_changed = true;
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Headphone Preview Cue (PFL)").size(11.0).strong().color(pal().dim));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_button("Test PFL")).clicked() {
+                                    if self.engine.play_test_chime(true) {
+                                        self.show_toast("Played test chime on PFL Headphone Out", false);
+                                    } else {
+                                        self.show_toast("Select a Headphone Cue (PFL) device first", true);
+                                    }
+                                }
+                                if ui.add(small_button("Stop PFL")).clicked() {
+                                    self.engine.stop_all_cues();
+                                    self.show_toast("Headphone cue stopped", false);
+                                }
+                                if cue_rate > 0 {
+                                    ui.label(RichText::new(format!("{cue_rate} Hz  {cue_ch} ch")).size(10.0).color(pal().dim2));
+                                }
+                            });
+                        });
+                        let prev_cue = self.prefs.cue_device.clone();
+                        let cue_label = self.prefs.cue_device.as_deref().unwrap_or("Disabled (none)");
+                        egui::ComboBox::from_id_salt("settings_cue_output")
+                            .selected_text(cue_label)
+                            .width(ui.available_width().max(180.0))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.prefs.cue_device, None, "Disabled (none)");
+                                for dev in &self.settings_devices {
+                                    ui.selectable_value(&mut self.prefs.cue_device, Some(dev.clone()), dev);
+                                }
+                            });
+                        if self.prefs.cue_device != prev_cue {
+                            devices_changed = true;
+                        }
+                        if devices_changed {
+                            self.engine
+                                .set_output_devices(self.prefs.main_device.clone(), self.prefs.cue_device.clone());
+                            save_prefs = true;
+                        }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Global Fade & Crossfade Durations").size(12.0).strong().color(pal().text));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Stop All fade").size(11.0).color(pal().dim));
+                            if ui
+                                .add(Slider::new(&mut self.prefs.stop_all_fade, 0.0..=5.0).suffix("s").fixed_decimals(2))
+                                .changed()
+                            {
+                                save_prefs = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Panic (Esc) fade").size(11.0).color(pal().dim));
+                            if ui
+                                .add(Slider::new(&mut self.prefs.panic_fade, 0.0..=8.0).suffix("s").fixed_decimals(2))
+                                .changed()
+                            {
+                                save_prefs = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Crossfade duration").size(11.0).color(pal().dim));
+                            if ui
+                                .add(Slider::new(&mut self.prefs.crossfade_secs, 0.1..=10.0).suffix("s").fixed_decimals(2))
+                                .changed()
+                            {
+                                save_prefs = true;
+                            }
+                        });
+                    }
+                    SettingsTab::Appearance => {
+                        if self.render_theme_studio_controls(ui) {
+                            self.applied_theme = None;
+                            save_prefs = true;
+                            request_state = true;
+                        }
+                        ui.add_space(8.0);
+                        if ui.add(small_button("Reset Custom Colors")).clicked() {
+                            self.prefs.custom_accent = None;
+                            self.prefs.custom_bg = None;
+                            self.prefs.custom_panel = None;
+                            self.applied_theme = None;
+                            save_prefs = true;
+                            request_state = true;
+                        }
+                    }
+                    SettingsTab::Shortcuts => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("All Application & Pad Shortcuts").size(12.0).strong().color(pal().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(small_button("Reset Defaults")).clicked() {
+                                    self.prefs.shortcuts = ShortcutMap::default();
+                                    self.shortcut_listening = None;
+                                    save_prefs = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        self.render_shortcuts_controls(ui, ctx);
+                    }
+                    SettingsTab::Access => {
+                        ui.label(RichText::new("Phone / WebUI Access Control & Pairing PIN").size(12.0).strong().color(pal().text));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 160.0).max(120.0);
+                            if ui
+                                .add(
+                                    TextEdit::singleline(&mut self.prefs.pairing_pin)
+                                        .hint_text("Pairing PIN (empty = open LAN/USB)")
+                                        .char_limit(24)
+                                        .desired_width(w),
+                                )
+                                .changed()
+                            {
+                                save_prefs = true;
+                            }
+                            if ui.add(small_button("Generate 4-digit")).clicked() {
+                                self.prefs.pairing_pin = ((now_ms() % 9000) + 1000).to_string();
+                                save_prefs = true;
+                            }
+                            if ui.add(small_button("Clear")).clicked() {
+                                self.prefs.pairing_pin.clear();
+                                save_prefs = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Remote Mixer Permissions").size(11.0).strong().color(pal().dim));
+                        let prev_perm = self.prefs.mixer_permission;
+                        ui.selectable_value(
+                            &mut self.prefs.mixer_permission,
+                            MixerPermission::Full,
+                            "Full Control (mix, seek, switch scenes & launch pads)",
+                        );
+                        ui.selectable_value(
+                            &mut self.prefs.mixer_permission,
+                            MixerPermission::MixerOnly,
+                            "Mixer Only (faders, mute, stop/seek - cannot trigger pads or scenes)",
+                        );
+                        ui.selectable_value(
+                            &mut self.prefs.mixer_permission,
+                            MixerPermission::ReadOnly,
+                            "Read-Only Monitor (live status & meters only)",
+                        );
+                        if self.prefs.mixer_permission != prev_perm {
+                            save_prefs = true;
+                        }
+                        if save_prefs {
+                            let pin = self.prefs.pairing_pin.trim().to_string();
+                            let pin_opt = if pin.is_empty() { None } else { Some(pin) };
+                            self.net.set_access(pin_opt, self.prefs.mixer_permission);
+                        }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Quick Connection & Diagnostic Windows").size(12.0).strong().color(pal().text));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(small_button("Wi-Fi / WebUI / QR Pairing...")).clicked() {
+                                open_pair_after = true;
+                            }
+                            if ui.add(small_button("USB Phone Connection...")).clicked() {
+                                open_usb_after = true;
+                            }
+                            if ui.add(small_button("Bluetooth Mixer Server...")).clicked() {
+                                open_bt_after = true;
+                            }
+                            if ui.add(small_button("USB MIDI Phone Guide...")).clicked() {
+                                open_midi_guide_after = true;
+                            }
+                            if ui.add(small_button("Diagnostics & Integrity...")).clicked() {
+                                open_diag_after = true;
+                            }
+                        });
+                    }
+                    SettingsTab::Midi => {
+                        let summary = self.midi_summary.clone();
+                        ui.label(RichText::new("MIDI Hardware & Learn Bindings").size(12.0).strong().color(pal().text));
+                        ui.add_space(6.0);
+                        Frame::new()
+                            .fill(pal().panel2)
+                            .stroke(Stroke::new(1.0, pal().line))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let dev = summary.active_device.as_deref().unwrap_or("No MIDI device detected");
+                                ui.label(
+                                    RichText::new(format!("Active device: {dev}  |  Rx {}  Tx {}", summary.rx_count, summary.tx_count))
+                                        .size(11.5)
+                                        .color(if summary.active_device.is_some() { GREEN } else { pal().dim }),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Custom learned bindings: {}", self.prefs.midi_bindings.len()))
+                                        .size(11.0)
+                                        .color(pal().dim2),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.add(primary_button("Open MIDI Learn & Mappings...")).clicked() {
+                                        open_midi_learn_after = true;
+                                    }
+                                    if ui.add(small_button("Scan MIDI Ports")).clicked() {
+                                        if let Some(midi) = &self.midi {
+                                            midi.scan();
+                                        }
+                                    }
+                                    if !self.prefs.midi_bindings.is_empty() && ui.add(small_button("Clear Custom Bindings")).clicked() {
+                                        self.prefs.midi_bindings.clear();
+                                        save_prefs = true;
+                                    }
+                                });
+                            });
+                    }
+                });
+        });
+
+        if save_prefs && self.persist_prefs {
+            self.prefs.save();
+        }
+        if request_state {
+            self.request_state();
+        }
+        if open_pick_folder {
+            self.settings_open = false;
+            self.pick_show_folder();
+        } else if open_pair_after {
+            self.settings_open = false;
+            self.open_pair();
+        } else if open_usb_after {
+            self.settings_open = false;
+            self.open_usb();
+        } else if open_bt_after {
+            self.settings_open = false;
+            self.bt_open = true;
+            if let Some(bt) = &self.bt {
+                bt.rescan();
+            }
+            self.net.fetch_addresses();
+        } else if open_midi_learn_after {
+            self.settings_open = false;
+            self.midi_modal_open = true;
+        } else if open_midi_guide_after {
+            self.settings_open = false;
+            self.midi_guide_open = true;
+        } else if open_diag_after {
+            self.settings_open = false;
+            self.open_diagnostics();
+        } else if open_update_after {
+            self.settings_open = false;
+            self.open_update_modal();
+        } else if close || modal.should_close() {
+            self.settings_open = false;
+            self.shortcut_listening = None;
         }
     }
 
@@ -8390,20 +9081,37 @@ impl SoundyApp {
         let Some(toast) = &self.toast else {
             return;
         };
-        if toast.shown_at.elapsed() > Duration::from_millis(2600) {
+        let elapsed_ms = toast.shown_at.elapsed().as_secs_f32() * 1000.0;
+        if elapsed_ms > 2600.0 {
             self.toast = None;
             return;
         }
-        let color = if toast.error { RED_SOFT } else { pal().text };
+        let anim_enabled = ANIM_PREFS.with(|c| c.get().0);
+        let alpha = if !anim_enabled {
+            1.0
+        } else if elapsed_ms < 160.0 {
+            (elapsed_ms / 160.0).clamp(0.0, 1.0)
+        } else if elapsed_ms > 2240.0 {
+            ((2600.0 - elapsed_ms) / 360.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let slide = if anim_enabled && elapsed_ms < 160.0 {
+            (1.0 - alpha) * 8.0
+        } else {
+            0.0
+        };
+        let color = (if toast.error { RED_SOFT } else { pal().text }).gamma_multiply(alpha);
         let max_w = (ctx.content_rect().width() - 48.0).clamp(180.0, 480.0);
         egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0 + slide))
+            .interactable(false)
             .show(ctx, |ui| {
                 ui.set_max_width(max_w);
                 Frame::new()
-                    .fill(Color32::from_rgb(0x1e, 0x24, 0x2c))
-                    .stroke(Stroke::new(1.0, pal().line2))
+                    .fill(pal().panel2.gamma_multiply(alpha))
+                    .stroke(Stroke::new(1.0, pal().line2.gamma_multiply(alpha)))
                     .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
@@ -8498,6 +9206,7 @@ impl eframe::App for SoundyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        set_anim_prefs(self.prefs.smooth_animations, self.prefs.animation_speed);
         let desired_theme = self.prefs.theme_config();
         if self.applied_theme.as_ref() != Some(&desired_theme) {
             self.applied_theme = Some(desired_theme.clone());
@@ -8658,6 +9367,7 @@ impl eframe::App for SoundyApp {
         self.update_modal(&ctx);
         self.diagnostics_modal(&ctx);
         self.themes_modal(&ctx);
+        self.settings_modal(&ctx);
         self.cue_editor_modal(&ctx);
         self.shortcuts_modal(&ctx);
         self.midi_learn_modal(&ctx);
@@ -8771,11 +9481,23 @@ fn scene_row(
     let mut action = None;
     let mut reordered_to = None;
     let mut actions_min_x: Option<f32> = None;
-    let fill = if active { pal().amber_row_bg } else { pal().panel2 };
-    let stroke_color = if active { pal().amber_row_border } else { pal().line };
+    let row_anim_id = ui.scope_id().with(("scene_anim", number, name));
+    let active_t = anim_t(ui.ctx(), row_anim_id.with("act"), active, 0.14);
+    let prev_hover = ui.ctx().memory(|m| m.data.get_temp::<bool>(row_anim_id.with("hv"))).unwrap_or(false);
+    let hover_t = anim_t(ui.ctx(), row_anim_id.with("hov"), prev_hover && !active, 0.11);
+    let fill = lerp_color(
+        lerp_color(pal().panel2, pal().btn_bg, hover_t * 0.7),
+        pal().amber_row_bg,
+        active_t,
+    );
+    let stroke_color = lerp_color(
+        lerp_color(pal().line, pal().line2, hover_t),
+        pal().amber_row_border,
+        active_t,
+    );
     let row = Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, stroke_color))
+        .stroke(Stroke::new(1.0 + active_t * 0.35, stroke_color))
         .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
         .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
@@ -8880,13 +9602,17 @@ fn scene_row(
             }
         }
     }
-    if response.hovered() && response.dnd_hover_payload::<SceneDrag>().is_none() {
-        ui.painter().rect_stroke(
-            click_rect,
-            CornerRadius::same(theme::RADIUS_ROW),
-            Stroke::new(1.0, pal().line2),
-            StrokeKind::Inside,
+    let hovered_row = response.hovered() && response.dnd_hover_payload::<SceneDrag>().is_none();
+    ui.ctx().memory_mut(|m| m.data.insert_temp(row_anim_id.with("hv"), hovered_row));
+    if active_t > 0.02 {
+        let bar_h = (rect.height() - 10.0).max(8.0) * active_t;
+        let cy = rect.center().y;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 2.0, cy - bar_h * 0.5),
+            egui::pos2(rect.left() + 5.0, cy + bar_h * 0.5),
         );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), pal().amber.gamma_multiply(active_t));
     }
     SceneRowResult {
         select,
@@ -8930,33 +9656,38 @@ fn pad_cell(
     let dnd_hover = response.dnd_hover_payload::<PadDrag>().is_some();
     let hovered = !dnd_hover && (response.hovered() || ui.rect_contains_pointer(rect));
     let pressed = response.is_pointer_button_down_on();
-    let fill = if pad.playing {
-        if pressed {
-            pal().amber_playing_press
-        } else {
-            pal().amber_playing_bg
-        }
-    } else if hovered {
-        Color32::from_rgb(0x1e, 0x23, 0x2b)
+    let pad_anim_id = ui.scope_id().with(("pad_anim", &pad.track.id));
+    let hover_t = anim_t(ui.ctx(), pad_anim_id.with("hov"), hovered, 0.11);
+    let play_t = anim_t(ui.ctx(), pad_anim_id.with("play"), pad.playing, 0.14);
+    let press_t = anim_t(ui.ctx(), pad_anim_id.with("press"), pad.playing && pressed, 0.06);
+
+    let idle_fill = lerp_color(pal().panel2, pal().btn_bg, hover_t * 0.85);
+    let play_fill = lerp_color(pal().amber_playing_bg, pal().amber_playing_press, press_t);
+    let fill = lerp_color(idle_fill, play_fill, play_t);
+
+    let base_border = if let Some([r, g, b]) = pad.defaults.color {
+        Color32::from_rgb(r, g, b)
+    } else if matches!(pad.status, PadStatus::Error) {
+        RED_BORDER
     } else {
-        pal().panel2
+        lerp_color(pal().line, pal().line2, hover_t)
     };
     let border = if dnd_hover {
         pal().amber
     } else if pad.armed_stop {
         RED
-    } else if pad.playing {
-        pal().amber
-    } else if let Some([r, g, b]) = pad.defaults.color {
-        Color32::from_rgb(r, g, b)
-    } else if matches!(pad.status, PadStatus::Error) {
-        RED_BORDER
-    } else if hovered {
-        pal().line2
     } else {
-        pal().line
+        lerp_color(base_border, pal().amber, play_t)
     };
     let painter = ui.painter();
+    if hover_t > 0.02 && !dnd_hover {
+        painter.rect_stroke(
+            rect.expand(hover_t * 1.5),
+            CornerRadius::same(theme::RADIUS_ROW + 1),
+            Stroke::new(1.0, pal().amber.gamma_multiply(hover_t * 0.30)),
+            StrokeKind::Outside,
+        );
+    }
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), fill);
     if let Some([r, g, b]) = pad.defaults.color {
         let bar = egui::Rect::from_min_size(rect.min + Vec2::new(2.0, 6.0), Vec2::new(4.0, rect.height() - 12.0));
@@ -8965,7 +9696,7 @@ fn pad_cell(
     painter.rect_stroke(
         rect,
         CornerRadius::same(theme::RADIUS_ROW),
-        Stroke::new(if dnd_hover { 2.0 } else if pad.playing { 1.5 } else { 1.0 }, border),
+        Stroke::new(if dnd_hover { 2.0 } else { 1.0 + play_t * 0.55 + hover_t * 0.2 }, border),
         StrokeKind::Inside,
     );
 
@@ -9020,10 +9751,12 @@ fn pad_cell(
     }
 
     let mut hover_action = None;
+    let strip_t = hover_t;
     if hovered && !matches!(pad.status, PadStatus::Error) {
+        let strip_offset_y = (1.0 - strip_t) * 4.0;
         let strip_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 8.0, rect.bottom() - 27.0),
-            rect.right_bottom() - Vec2::new(8.0, 5.0),
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 27.0 + strip_offset_y),
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 5.0 + strip_offset_y),
         );
         let btn_gap = 3.0;
         let btn_w = ((strip_rect.width() - btn_gap * 3.0) / 4.0).max(24.0);
@@ -9034,7 +9767,7 @@ fn pad_cell(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         bar_ui.spacing_mut().item_spacing.x = btn_gap;
-        bar_ui.set_clip_rect(strip_rect.expand(1.0));
+        bar_ui.set_clip_rect(rect.shrink(3.0));
 
         let fade_lbl = pad_hover_chip("Fade", hover_keys.fade);
         let fade_tip = if pad.playing {
@@ -9042,9 +9775,9 @@ fn pad_cell(
         } else {
             format!("Fade in 2.0s  [Hover key: {}]", hover_keys.fade)
         };
-        let fade_btn = Button::new(RichText::new(fade_lbl).size(9.0).color(pal().text))
-            .fill(pal().btn_bg)
-            .stroke(Stroke::new(1.0, pal().line2))
+        let fade_btn = Button::new(RichText::new(fade_lbl).size(9.0).color(pal().text.gamma_multiply(strip_t.max(0.25))))
+            .fill(pal().btn_bg.gamma_multiply(strip_t.max(0.25)))
+            .stroke(Stroke::new(1.0, pal().line2.gamma_multiply(strip_t.max(0.25))))
             .corner_radius(CornerRadius::same(5))
             .min_size(Vec2::new(btn_w, btn_h));
         if bar_ui.add(fade_btn).on_hover_text(fade_tip).clicked() {
@@ -9052,9 +9785,9 @@ fn pad_cell(
         }
 
         let xfd_lbl = pad_hover_chip("XFd", hover_keys.crossfade);
-        let xfd_btn = Button::new(RichText::new(xfd_lbl).size(9.0).strong().color(pal().amber))
-            .fill(pal().amber_chip_bg)
-            .stroke(Stroke::new(1.0, pal().amber_chip_border))
+        let xfd_btn = Button::new(RichText::new(xfd_lbl).size(9.0).strong().color(pal().amber.gamma_multiply(strip_t.max(0.25))))
+            .fill(pal().amber_chip_bg.gamma_multiply(strip_t.max(0.25)))
+            .stroke(Stroke::new(1.0, pal().amber_chip_border.gamma_multiply(strip_t.max(0.25))))
             .corner_radius(CornerRadius::same(5))
             .min_size(Vec2::new(btn_w, btn_h));
         if bar_ui
@@ -9066,9 +9799,9 @@ fn pad_cell(
         }
 
         let cut_lbl = pad_hover_chip("Cut", hover_keys.cut);
-        let cut_btn = Button::new(RichText::new(cut_lbl).size(9.0).color(pal().text))
-            .fill(pal().btn_bg)
-            .stroke(Stroke::new(1.0, pal().line2))
+        let cut_btn = Button::new(RichText::new(cut_lbl).size(9.0).color(pal().text.gamma_multiply(strip_t.max(0.25))))
+            .fill(pal().btn_bg.gamma_multiply(strip_t.max(0.25)))
+            .stroke(Stroke::new(1.0, pal().line2.gamma_multiply(strip_t.max(0.25))))
             .corner_radius(CornerRadius::same(5))
             .min_size(Vec2::new(btn_w, btn_h));
         if bar_ui
@@ -9085,15 +9818,15 @@ fn pad_cell(
         let sl_short = if pad.playing { "Stop" } else { "Loop" };
         let sl_lbl = pad_hover_chip(sl_short, hover_keys.stop_loop);
         let sl_btn = if pad.playing {
-            Button::new(RichText::new(sl_lbl).size(9.0).strong().color(RED_SOFT))
-                .fill(RED_BG_DEEP)
-                .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
+            Button::new(RichText::new(sl_lbl).size(9.0).strong().color(RED_SOFT.gamma_multiply(strip_t.max(0.25))))
+                .fill(RED_BG_DEEP.gamma_multiply(strip_t.max(0.25)))
+                .stroke(Stroke::new(1.0, RED_BORDER_STRONG.gamma_multiply(strip_t.max(0.25))))
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(btn_w, btn_h))
         } else {
-            Button::new(RichText::new(sl_lbl).size(9.0).color(pal().text))
-                .fill(pal().btn_bg)
-                .stroke(Stroke::new(1.0, pal().line2))
+            Button::new(RichText::new(sl_lbl).size(9.0).color(pal().text.gamma_multiply(strip_t.max(0.25))))
+                .fill(pal().btn_bg.gamma_multiply(strip_t.max(0.25)))
+                .stroke(Stroke::new(1.0, pal().line2.gamma_multiply(strip_t.max(0.25))))
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(btn_w, btn_h))
         };
@@ -9147,18 +9880,18 @@ fn pad_cell(
             FontId::proportional(9.5),
             foot_color,
         );
-        let dot_color = if pad.playing {
-            pal().amber
-        } else {
+        let dot_color = lerp_color(
             match pad.status {
                 PadStatus::Ready => GREEN,
                 PadStatus::Loading => pal().dim2,
                 PadStatus::Error => RED,
-            }
-        };
+            },
+            pal().amber,
+            play_t,
+        );
         ui.painter().with_clip_rect(rect.shrink(2.0)).circle_filled(
             rect.right_bottom() + Vec2::new(-12.0, -13.0),
-            if pad.playing { 4.0 } else { 3.0 },
+            3.0 + play_t * 1.2,
             dot_color,
         );
     }
@@ -9325,13 +10058,15 @@ fn vu_meter_bar(ui: &mut Ui, width: f32, height: f32, peak: f32, clipping: bool)
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius::same(2), pal().input_bg);
-    let norm = (peak / 1.1).clamp(0.0, 1.0);
+    let raw_norm = (peak / 1.1).clamp(0.0, 1.0);
+    let meter_id = ui.scope_id().with(("vu_bar", (rect.min.x.round() as i32), (rect.min.y.round() as i32)));
+    let norm = anim_f(ui.ctx(), meter_id, raw_norm, 0.08).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(2.0);
         let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
         let col = if clipping || peak >= 0.96 {
             RED
-        } else if peak >= 0.72 {
+        } else if norm >= 0.65 {
             pal().amber
         } else {
             GREEN

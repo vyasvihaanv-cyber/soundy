@@ -29,6 +29,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_anim_speed() -> f32 {
+    1.0
+}
+
+fn default_swipe_threshold() -> f32 {
+    160.0
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ShortcutMap {
@@ -209,6 +217,14 @@ pub struct Prefs {
     pub pairing_pin: String,
     #[serde(default)]
     pub mixer_permission: MixerPermission,
+    #[serde(default = "default_true")]
+    pub smooth_animations: bool,
+    #[serde(default = "default_anim_speed")]
+    pub animation_speed: f32,
+    #[serde(default = "default_true")]
+    pub scroll_scene_swipe: bool,
+    #[serde(default = "default_swipe_threshold")]
+    pub scroll_swipe_threshold: f32,
 }
 
 impl Default for Prefs {
@@ -234,6 +250,10 @@ impl Default for Prefs {
             minimize_to_tray: true,
             pairing_pin: String::new(),
             mixer_permission: MixerPermission::Full,
+            smooth_animations: true,
+            animation_speed: default_anim_speed(),
+            scroll_scene_swipe: true,
+            scroll_swipe_threshold: default_swipe_threshold(),
         }
     }
 }
@@ -263,6 +283,14 @@ impl Prefs {
             prefs.crossfade_secs = default_crossfade();
         }
         prefs.crossfade_secs = prefs.crossfade_secs.clamp(0.1, 10.0);
+        if !prefs.animation_speed.is_finite() {
+            prefs.animation_speed = default_anim_speed();
+        }
+        prefs.animation_speed = prefs.animation_speed.clamp(0.4, 2.5);
+        if !prefs.scroll_swipe_threshold.is_finite() {
+            prefs.scroll_swipe_threshold = default_swipe_threshold();
+        }
+        prefs.scroll_swipe_threshold = prefs.scroll_swipe_threshold.clamp(80.0, 320.0);
         prefs
     }
 
@@ -399,5 +427,15 @@ mod tests {
         assert_eq!(legacy.next_scene, "N");
         assert_eq!(legacy.hover_crossfade, "X");
         assert_eq!(legacy.hover_fade, "F");
+    }
+
+    #[test]
+    fn prefs_animation_and_swipe_defaults_deserialize_cleanly() {
+        let legacy: super::Prefs = serde_json::from_str(r#"{"master":0.75}"#).unwrap();
+        assert_eq!(legacy.master, 0.75);
+        assert!(legacy.smooth_animations);
+        assert!((legacy.animation_speed - 1.0).abs() < 0.001);
+        assert!(legacy.scroll_scene_swipe);
+        assert!((legacy.scroll_swipe_threshold - 160.0).abs() < 0.001);
     }
 }

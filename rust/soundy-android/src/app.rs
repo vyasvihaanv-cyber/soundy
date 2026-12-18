@@ -1463,9 +1463,9 @@ impl MixerApp {
                     let custom_rgb = defaults.and_then(|d| d.color);
                     let category = defaults.map(|d| d.category).unwrap_or(PadCategory::Default);
                     let custom_c32 = custom_rgb.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
-                    let fill = if is_playing {
-                        pal().amber_playing_bg
-                    } else if let Some(rgb) = custom_rgb {
+                    let pad_anim_id = ui.scope_id().with(("mob_pad", &track.id));
+                    let play_t = ui.ctx().animate_bool_with_time(pad_anim_id.with("play"), is_playing, 0.14);
+                    let base_fill = if let Some(rgb) = custom_rgb {
                         let [pr, pg, pb] = theme::mix_rgb(
                             [pal().panel2.r(), pal().panel2.g(), pal().panel2.b()],
                             rgb,
@@ -1475,11 +1475,8 @@ impl MixerApp {
                     } else {
                         pal().panel2
                     };
-                    let border = if is_playing {
-                        pal().amber
-                    } else {
-                        custom_c32.unwrap_or(pal().line)
-                    };
+                    let fill = lerp_color(base_fill, pal().amber_playing_bg, play_t);
+                    let border = lerp_color(custom_c32.unwrap_or(pal().line), pal().amber, play_t);
                     let (rect, resp) = ui.allocate_exact_size(
                         Vec2::new(pad_w, 72.0),
                         if can_trig { Sense::click() } else { Sense::hover() },
@@ -1489,7 +1486,7 @@ impl MixerApp {
                     painter.rect_stroke(
                         rect,
                         CornerRadius::same(theme::RADIUS_ROW),
-                        Stroke::new(if is_playing || custom_c32.is_some() { 1.5 } else { 1.0 }, border),
+                        Stroke::new(if custom_c32.is_some() { 1.5 } else { 1.0 + play_t * 0.5 }, border),
                         StrokeKind::Inside,
                     );
                     if let Some(accent_bar) = custom_c32 {
@@ -1911,18 +1908,26 @@ impl eframe::App for MixerApp {
                         }
 
                         if let Some((msg, at)) = &self.toast {
-                            if at.elapsed() < Duration::from_secs(4) {
+                            let elapsed = at.elapsed().as_secs_f32();
+                            if elapsed < 4.0 {
+                                let alpha = if elapsed < 0.16 {
+                                    (elapsed / 0.16).clamp(0.0, 1.0)
+                                } else if elapsed > 3.6 {
+                                    ((4.0 - elapsed) / 0.4).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
                                 ui.add_space(10.0);
                                 Frame::new()
-                                    .fill(RED_BG_DEEP)
-                                    .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
+                                    .fill(RED_BG_DEEP.gamma_multiply(alpha))
+                                    .stroke(Stroke::new(1.0, RED_BORDER_STRONG.gamma_multiply(alpha)))
                                     .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
                                     .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.add(
                                             Label::new(
-                                                RichText::new(msg).size(11.5).color(RED_SOFT),
+                                                RichText::new(msg).size(11.5).color(RED_SOFT.gamma_multiply(alpha)),
                                             )
                                             .wrap(),
                                         );
@@ -1947,18 +1952,37 @@ impl eframe::App for MixerApp {
     }
 }
 
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return a;
+    }
+    if t >= 0.999 {
+        return b;
+    }
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) + ((y as f32) - (x as f32)) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 fn vu_meter_bar(ui: &mut egui::Ui, width: f32, height: f32, peak: f32, clipping: bool) {
     let w = width.max(40.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius::same(3), pal().input_bg);
-    let norm = (peak / 1.1).clamp(0.0, 1.0);
+    let raw_norm = (peak / 1.1).clamp(0.0, 1.0);
+    let meter_id = ui.scope_id().with(("mob_vu", (rect.min.x.round() as i32), (rect.min.y.round() as i32)));
+    let norm = ui.ctx().animate_value_with_time(meter_id, raw_norm, 0.08).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(3.0);
         let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
         let col = if clipping || peak >= 0.96 {
             RED
-        } else if peak >= 0.72 {
+        } else if norm >= 0.65 {
             pal().amber
         } else {
             GREEN
