@@ -10820,7 +10820,9 @@ fn scene_row(
                                 Label::new(
                                     RichText::new(name).size(12.5).strong().color(pal().text),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .selectable(false)
+                                .sense(Sense::empty()),
                             );
                             ui.add(
                                 Label::new(
@@ -10828,7 +10830,9 @@ fn scene_row(
                                         .size(9.5)
                                         .color(if playing { GREEN } else { pal().dim2 }),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .selectable(false)
+                                .sense(Sense::empty()),
                             );
                         });
                     });
@@ -10988,6 +10992,7 @@ fn pad_cell(
             .layout(Layout::top_down(Align::LEFT)),
     );
     child.set_clip_rect(rect.shrink(4.0));
+    child.style_mut().interaction.selectable_labels = false;
     child.add(
         Label::new(
             RichText::new(&pad.track.name)
@@ -11001,7 +11006,9 @@ fn pad_cell(
                 .strong()
                 .color(name_color),
         )
-        .truncate(),
+        .truncate()
+        .selectable(false)
+        .sense(Sense::empty()),
     );
     if !compact {
         child.add(
@@ -11014,7 +11021,9 @@ fn pad_cell(
                 .size(9.5)
                 .color(pal().dim2),
             )
-            .truncate(),
+            .truncate()
+            .selectable(false)
+            .sense(Sense::empty()),
         );
     }
     if let Some(hk) = hk_text {
