@@ -37,6 +37,64 @@ fn default_swipe_threshold() -> f32 {
     160.0
 }
 
+fn default_swipe_cooldown_ms() -> u32 {
+    450
+}
+
+fn default_swipe_reset_ms() -> u32 {
+    240
+}
+
+fn default_anim_intensity() -> f32 {
+    1.0
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AnimationStyle {
+    Crisp,
+    #[default]
+    Smooth,
+    Expressive,
+    Minimal,
+}
+
+impl AnimationStyle {
+    pub const ALL: [AnimationStyle; 4] = [
+        AnimationStyle::Crisp,
+        AnimationStyle::Smooth,
+        AnimationStyle::Expressive,
+        AnimationStyle::Minimal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimationStyle::Crisp => "Crisp",
+            AnimationStyle::Smooth => "Smooth",
+            AnimationStyle::Expressive => "Expressive",
+            AnimationStyle::Minimal => "Minimal",
+        }
+    }
+
+    pub fn duration_scale(self) -> f32 {
+        match self {
+            AnimationStyle::Crisp => 0.65,
+            AnimationStyle::Smooth => 1.0,
+            AnimationStyle::Expressive => 1.3,
+            AnimationStyle::Minimal => 0.75,
+        }
+    }
+
+    pub fn intensity_scale(self) -> f32 {
+        match self {
+            AnimationStyle::Crisp => 0.75,
+            AnimationStyle::Smooth => 1.0,
+            AnimationStyle::Expressive => 1.45,
+            AnimationStyle::Minimal => 0.4,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ShortcutMap {
@@ -219,12 +277,28 @@ pub struct Prefs {
     pub mixer_permission: MixerPermission,
     #[serde(default = "default_true")]
     pub smooth_animations: bool,
+    #[serde(default)]
+    pub animation_style: AnimationStyle,
     #[serde(default = "default_anim_speed")]
     pub animation_speed: f32,
+    #[serde(default = "default_anim_intensity")]
+    pub animation_intensity: f32,
+    #[serde(default = "default_true")]
+    pub anim_hover_cards: bool,
+    #[serde(default = "default_true")]
+    pub anim_meters: bool,
+    #[serde(default = "default_true")]
+    pub anim_toasts_overlays: bool,
     #[serde(default = "default_true")]
     pub scroll_scene_swipe: bool,
     #[serde(default = "default_swipe_threshold")]
     pub scroll_swipe_threshold: f32,
+    #[serde(default = "default_swipe_cooldown_ms")]
+    pub scroll_swipe_cooldown_ms: u32,
+    #[serde(default = "default_swipe_reset_ms")]
+    pub scroll_swipe_reset_ms: u32,
+    #[serde(default)]
+    pub scroll_swipe_invert: bool,
 }
 
 impl Default for Prefs {
@@ -251,9 +325,17 @@ impl Default for Prefs {
             pairing_pin: String::new(),
             mixer_permission: MixerPermission::Full,
             smooth_animations: true,
+            animation_style: AnimationStyle::Smooth,
             animation_speed: default_anim_speed(),
+            animation_intensity: default_anim_intensity(),
+            anim_hover_cards: true,
+            anim_meters: true,
+            anim_toasts_overlays: true,
             scroll_scene_swipe: true,
             scroll_swipe_threshold: default_swipe_threshold(),
+            scroll_swipe_cooldown_ms: default_swipe_cooldown_ms(),
+            scroll_swipe_reset_ms: default_swipe_reset_ms(),
+            scroll_swipe_invert: false,
         }
     }
 }
@@ -286,11 +368,17 @@ impl Prefs {
         if !prefs.animation_speed.is_finite() {
             prefs.animation_speed = default_anim_speed();
         }
-        prefs.animation_speed = prefs.animation_speed.clamp(0.4, 2.5);
+        prefs.animation_speed = prefs.animation_speed.clamp(0.35, 3.0);
+        if !prefs.animation_intensity.is_finite() {
+            prefs.animation_intensity = default_anim_intensity();
+        }
+        prefs.animation_intensity = prefs.animation_intensity.clamp(0.2, 2.0);
         if !prefs.scroll_swipe_threshold.is_finite() {
             prefs.scroll_swipe_threshold = default_swipe_threshold();
         }
-        prefs.scroll_swipe_threshold = prefs.scroll_swipe_threshold.clamp(80.0, 320.0);
+        prefs.scroll_swipe_threshold = prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
+        prefs.scroll_swipe_cooldown_ms = prefs.scroll_swipe_cooldown_ms.clamp(150, 1500);
+        prefs.scroll_swipe_reset_ms = prefs.scroll_swipe_reset_ms.clamp(100, 800);
         prefs
     }
 
@@ -437,5 +525,13 @@ mod tests {
         assert!((legacy.animation_speed - 1.0).abs() < 0.001);
         assert!(legacy.scroll_scene_swipe);
         assert!((legacy.scroll_swipe_threshold - 160.0).abs() < 0.001);
+        assert_eq!(legacy.animation_style, super::AnimationStyle::Smooth);
+        assert!((legacy.animation_intensity - 1.0).abs() < 0.001);
+        assert!(legacy.anim_hover_cards);
+        assert!(legacy.anim_meters);
+        assert!(legacy.anim_toasts_overlays);
+        assert_eq!(legacy.scroll_swipe_cooldown_ms, 450);
+        assert_eq!(legacy.scroll_swipe_reset_ms, 240);
+        assert!(!legacy.scroll_swipe_invert);
     }
 }

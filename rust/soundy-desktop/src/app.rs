@@ -29,8 +29,8 @@ use crate::midi::{MidiEvent, MidiHandle};
 use crate::net::{spawn_net, ImportSource, NetConfig, NetEvent, NetHandle};
 use crate::pdf_view::PdfViewerState;
 use crate::prefs::{
-    MidiBinding, MidiSourceKind, MidiTarget, Prefs, SavedVoice, SessionSnapshot, ShortcutMap,
-    ShowProfile,
+    AnimationStyle, MidiBinding, MidiSourceKind, MidiTarget, Prefs, SavedVoice, SessionSnapshot,
+    ShortcutMap, ShowProfile,
 };
 use crate::tray::{TrayCommand, TrayHandle};
 use crate::usb::UsbSnapshot;
@@ -134,9 +134,40 @@ impl UiPalette {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AnimRuntime {
+    enabled: bool,
+    style: AnimationStyle,
+    speed: f32,
+    intensity: f32,
+    hover_cards: bool,
+    meters: bool,
+    toasts_overlays: bool,
+}
+
+impl AnimRuntime {
+    const DEFAULT: Self = Self {
+        enabled: true,
+        style: AnimationStyle::Smooth,
+        speed: 1.0,
+        intensity: 1.0,
+        hover_cards: true,
+        meters: true,
+        toasts_overlays: true,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimChannel {
+    HoverCard,
+    Meter,
+    Overlay,
+    General,
+}
+
 std::thread_local! {
     static UI_PAL: std::cell::Cell<UiPalette> = const { std::cell::Cell::new(UiPalette::DEFAULT) };
-    static ANIM_PREFS: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((true, 1.0)) };
+    static ANIM_PREFS: std::cell::Cell<AnimRuntime> = const { std::cell::Cell::new(AnimRuntime::DEFAULT) };
 }
 
 fn pal() -> UiPalette {
@@ -148,26 +179,60 @@ fn set_ui_palette(theme_pal: &ThemePalette) {
     UI_PAL.with(|cell| cell.set(next));
 }
 
-fn set_anim_prefs(enabled: bool, speed: f32) {
-    ANIM_PREFS.with(|cell| cell.set((enabled, speed.clamp(0.4, 2.5))));
+fn set_anim_prefs(prefs: &Prefs) {
+    ANIM_PREFS.with(|cell| {
+        cell.set(AnimRuntime {
+            enabled: prefs.smooth_animations,
+            style: prefs.animation_style,
+            speed: prefs.animation_speed.clamp(0.35, 3.0),
+            intensity: prefs.animation_intensity.clamp(0.2, 2.0),
+            hover_cards: prefs.anim_hover_cards,
+            meters: prefs.anim_meters,
+            toasts_overlays: prefs.anim_toasts_overlays,
+        });
+    });
 }
 
-fn anim_t(ctx: &egui::Context, id: egui::Id, value: bool, base_secs: f32) -> f32 {
-    let (enabled, speed) = ANIM_PREFS.with(|c| c.get());
-    if !enabled {
+fn anim_channel_enabled(rt: AnimRuntime, ch: AnimChannel) -> bool {
+    if !rt.enabled {
+        return false;
+    }
+    match ch {
+        AnimChannel::HoverCard => rt.hover_cards,
+        AnimChannel::Meter => rt.meters,
+        AnimChannel::Overlay => rt.toasts_overlays,
+        AnimChannel::General => true,
+    }
+}
+
+fn anim_intensity(ch: AnimChannel) -> f32 {
+    let rt = ANIM_PREFS.with(|c| c.get());
+    if !anim_channel_enabled(rt, ch) {
+        return 0.0;
+    }
+    (rt.intensity * rt.style.intensity_scale()).clamp(0.15, 2.5)
+}
+
+fn anim_t_ch(ctx: &egui::Context, id: egui::Id, ch: AnimChannel, value: bool, base_secs: f32) -> f32 {
+    let rt = ANIM_PREFS.with(|c| c.get());
+    if !anim_channel_enabled(rt, ch) {
         return if value { 1.0 } else { 0.0 };
     }
-    let dur = (base_secs / speed).clamp(0.03, 0.55);
+    let dur = (base_secs * rt.style.duration_scale() / rt.speed).clamp(0.025, 0.75);
     ctx.animate_bool_with_time(id, value, dur)
 }
 
-fn anim_f(ctx: &egui::Context, id: egui::Id, value: f32, base_secs: f32) -> f32 {
-    let (enabled, speed) = ANIM_PREFS.with(|c| c.get());
-    if !enabled {
+fn anim_f_ch(ctx: &egui::Context, id: egui::Id, ch: AnimChannel, value: f32, base_secs: f32) -> f32 {
+    let rt = ANIM_PREFS.with(|c| c.get());
+    if !anim_channel_enabled(rt, ch) {
         return value;
     }
-    let dur = (base_secs / speed).clamp(0.03, 0.55);
+    let dur = (base_secs * rt.style.duration_scale() / rt.speed).clamp(0.025, 0.75);
     ctx.animate_value_with_time(id, value, dur)
+}
+
+fn anim_t(ctx: &egui::Context, id: egui::Id, value: bool, base_secs: f32) -> f32 {
+    anim_t_ch(ctx, id, AnimChannel::General, value, base_secs)
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -2694,7 +2759,9 @@ impl SoundyApp {
             self.scene_swipe_pull = 0.0;
             return;
         }
-        let threshold = self.prefs.scroll_swipe_threshold.clamp(80.0, 320.0);
+        let threshold = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
+        let cooldown_ms = u64::from(self.prefs.scroll_swipe_cooldown_ms.clamp(150, 1500));
+        let reset_ms = u64::from(self.prefs.scroll_swipe_reset_ms.clamp(100, 800));
         if let Some(until) = self.scene_swipe_cooldown {
             if Instant::now() < until {
                 self.scene_swipe_pull = 0.0;
@@ -2721,7 +2788,7 @@ impl SoundyApp {
                 self.scene_swipe_pull = 0.0;
             }
         } else if let Some(last) = self.scene_swipe_last_scroll {
-            if last.elapsed() > Duration::from_millis(240) {
+            if last.elapsed() > Duration::from_millis(reset_ms) {
                 self.scene_swipe_pull *= 0.65;
                 if self.scene_swipe_pull.abs() < 4.0 {
                     self.scene_swipe_pull = 0.0;
@@ -2733,47 +2800,65 @@ impl SoundyApp {
         if self.scene_swipe_pull >= threshold {
             self.scene_swipe_pull = 0.0;
             self.scene_swipe_last_scroll = None;
-            self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(450));
-            self.next_scene();
+            self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(cooldown_ms));
+            if self.prefs.scroll_swipe_invert {
+                self.previous_scene();
+            } else {
+                self.next_scene();
+            }
         } else if self.scene_swipe_pull <= -threshold {
             self.scene_swipe_pull = 0.0;
             self.scene_swipe_last_scroll = None;
-            self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(450));
-            self.previous_scene();
+            self.scene_swipe_cooldown = Some(Instant::now() + Duration::from_millis(cooldown_ms));
+            if self.prefs.scroll_swipe_invert {
+                self.next_scene();
+            } else {
+                self.previous_scene();
+            }
         }
     }
 
     fn draw_scene_swipe_overlay(&self, ctx: &egui::Context) {
-        let threshold = self.prefs.scroll_swipe_threshold.clamp(80.0, 320.0);
+        let threshold = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
         let pull = self.scene_swipe_pull;
-        let active = self.prefs.scroll_scene_swipe && pull.abs() >= 18.0 && !self.scenes.is_empty();
-        let alpha = anim_t(ctx, egui::Id::unique("scene_swipe_vis"), active, 0.12);
+        let active = self.prefs.scroll_scene_swipe && pull.abs() >= 14.0 && !self.scenes.is_empty();
+        let alpha = anim_t_ch(ctx, egui::Id::unique("scene_swipe_vis"), AnimChannel::Overlay, active, 0.12);
         if alpha <= 0.01 {
             return;
         }
-        let next = pull >= 0.0;
+        let pulling_down = pull >= 0.0;
+        let go_next = if self.prefs.scroll_swipe_invert { !pulling_down } else { pulling_down };
         let raw_progress = if active {
             (pull.abs() / threshold).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let progress = anim_f(ctx, egui::Id::unique("scene_swipe_prog"), raw_progress, 0.08);
+        let progress = anim_f_ch(ctx, egui::Id::unique("scene_swipe_prog"), AnimChannel::Overlay, raw_progress, 0.08);
         let pct = (progress * 100.0).round() as i32;
-        let label = if next {
+        let label = if go_next {
             match self.next_scene_target() {
-                Some(idx) => format!("v Keep scrolling for Next Scene: {} ({pct}%)", self.scenes[idx].name),
+                Some(idx) => format!(
+                    "{} Keep scrolling for Next Scene: {} ({pct}%)",
+                    if pulling_down { "v" } else { "^" },
+                    self.scenes[idx].name
+                ),
                 None => format!("End of scenes ({pct}%)"),
             }
         } else {
             match self.previous_scene_target() {
-                Some(idx) => format!("^ Keep scrolling for Prev Scene: {} ({pct}%)", self.scenes[idx].name),
+                Some(idx) => format!(
+                    "{} Keep scrolling for Prev Scene: {} ({pct}%)",
+                    if pulling_down { "v" } else { "^" },
+                    self.scenes[idx].name
+                ),
                 None => format!("First scene ({pct}%)"),
             }
         };
-        let (align, offset) = if next {
-            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0 + (1.0 - alpha) * 10.0))
+        let lift = 10.0 * anim_intensity(AnimChannel::Overlay).min(1.5);
+        let (align, offset) = if pulling_down {
+            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0 + (1.0 - alpha) * lift))
         } else {
-            (Align2::CENTER_TOP, Vec2::new(0.0, 128.0 - (1.0 - alpha) * 10.0))
+            (Align2::CENTER_TOP, Vec2::new(0.0, 128.0 - (1.0 - alpha) * lift))
         };
         egui::Area::new(egui::Id::unique("scene_swipe_overlay"))
             .order(egui::Order::Foreground)
@@ -8366,33 +8451,87 @@ impl SoundyApp {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.label(
-            RichText::new("Motion & UI Animations")
-                .size(12.0)
-                .strong()
-                .color(pal().text),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Motion & UI Animations")
+                    .size(12.0)
+                    .strong()
+                    .color(pal().text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(small_button("Reset Motion Defaults")).clicked() {
+                    self.prefs.smooth_animations = true;
+                    self.prefs.animation_style = AnimationStyle::Smooth;
+                    self.prefs.animation_speed = 1.0;
+                    self.prefs.animation_intensity = 1.0;
+                    self.prefs.anim_hover_cards = true;
+                    self.prefs.anim_meters = true;
+                    self.prefs.anim_toasts_overlays = true;
+                    changed = true;
+                }
+            });
+        });
         ui.add_space(4.0);
         if ui
             .checkbox(
                 &mut self.prefs.smooth_animations,
-                "Smooth UI animations (hover transitions, active glow, meters, overlays)",
+                "Enable smooth UI animations (non-blocking visual transitions)",
             )
             .changed()
         {
             changed = true;
         }
         ui.add_enabled_ui(self.prefs.smooth_animations, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Animation speed").size(11.0).color(pal().dim));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Style:").size(11.0).color(pal().dim));
+                for style in AnimationStyle::ALL {
+                    let active = self.prefs.animation_style == style;
+                    if ui.selectable_label(active, style.label()).clicked() {
+                        self.prefs.animation_style = style;
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Speed").size(11.0).color(pal().dim));
                 if ui
                     .add(
-                        Slider::new(&mut self.prefs.animation_speed, 0.5..=2.0)
+                        Slider::new(&mut self.prefs.animation_speed, 0.35..=3.0)
                             .suffix("x")
                             .fixed_decimals(2),
                     )
                     .changed()
                 {
+                    changed = true;
+                }
+                for (spd, lbl) in [(0.75f32, "0.75x"), (1.0, "1x"), (1.5, "1.5x"), (2.0, "2x")] {
+                    if ui.add(small_button(lbl)).clicked() {
+                        self.prefs.animation_speed = spd;
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Intensity / glow").size(11.0).color(pal().dim));
+                if ui
+                    .add(
+                        Slider::new(&mut self.prefs.animation_intensity, 0.2..=2.0)
+                            .suffix("x")
+                            .fixed_decimals(2),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.prefs.anim_hover_cards, "Pad & scene cards").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut self.prefs.anim_meters, "VU meters").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut self.prefs.anim_toasts_overlays, "Toasts, flash & overlays").changed() {
                     changed = true;
                 }
             });
@@ -8662,11 +8801,11 @@ impl SoundyApp {
                             save_prefs = true;
                         }
                         ui.add_enabled_ui(self.prefs.scroll_scene_swipe, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Scroll pull distance").size(11.0).color(pal().dim));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Scroll length").size(11.0).color(pal().dim));
                                 if ui
                                     .add(
-                                        Slider::new(&mut self.prefs.scroll_swipe_threshold, 80.0..=320.0)
+                                        Slider::new(&mut self.prefs.scroll_swipe_threshold, 40.0..=600.0)
                                             .suffix(" pt")
                                             .fixed_decimals(0),
                                     )
@@ -8674,7 +8813,48 @@ impl SoundyApp {
                                 {
                                     save_prefs = true;
                                 }
+                                for (val, lbl) in [
+                                    (80.0f32, "Short (80)"),
+                                    (160.0, "Medium (160)"),
+                                    (280.0, "Long (280)"),
+                                    (420.0, "XL (420)"),
+                                ] {
+                                    let active = (self.prefs.scroll_swipe_threshold - val).abs() < 2.0;
+                                    if ui.selectable_label(active, lbl).clicked() {
+                                        self.prefs.scroll_swipe_threshold = val;
+                                        save_prefs = true;
+                                    }
+                                }
                             });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Trigger cooldown").size(11.0).color(pal().dim));
+                                let mut cd = self.prefs.scroll_swipe_cooldown_ms as i32;
+                                if ui
+                                    .add(Slider::new(&mut cd, 150..=1500).suffix(" ms"))
+                                    .changed()
+                                {
+                                    self.prefs.scroll_swipe_cooldown_ms = cd.clamp(150, 1500) as u32;
+                                    save_prefs = true;
+                                }
+                                ui.label(RichText::new("Reset delay").size(11.0).color(pal().dim));
+                                let mut rs = self.prefs.scroll_swipe_reset_ms as i32;
+                                if ui
+                                    .add(Slider::new(&mut rs, 100..=800).suffix(" ms"))
+                                    .changed()
+                                {
+                                    self.prefs.scroll_swipe_reset_ms = rs.clamp(100, 800) as u32;
+                                    save_prefs = true;
+                                }
+                            });
+                            if ui
+                                .checkbox(
+                                    &mut self.prefs.scroll_swipe_invert,
+                                    "Invert scroll direction (scroll up = Next Scene, scroll down = Prev Scene)",
+                                )
+                                .changed()
+                            {
+                                save_prefs = true;
+                            }
                         });
 
                         ui.add_space(10.0);
@@ -9086,7 +9266,9 @@ impl SoundyApp {
             self.toast = None;
             return;
         }
-        let anim_enabled = ANIM_PREFS.with(|c| c.get().0);
+        let rt = ANIM_PREFS.with(|c| c.get());
+        let anim_enabled = anim_channel_enabled(rt, AnimChannel::Overlay);
+        let intensity = anim_intensity(AnimChannel::Overlay);
         let alpha = if !anim_enabled {
             1.0
         } else if elapsed_ms < 160.0 {
@@ -9097,7 +9279,7 @@ impl SoundyApp {
             1.0
         };
         let slide = if anim_enabled && elapsed_ms < 160.0 {
-            (1.0 - alpha) * 8.0
+            (1.0 - alpha) * 8.0 * intensity.min(1.5)
         } else {
             0.0
         };
@@ -9206,7 +9388,7 @@ impl eframe::App for SoundyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        set_anim_prefs(self.prefs.smooth_animations, self.prefs.animation_speed);
+        set_anim_prefs(&self.prefs);
         let desired_theme = self.prefs.theme_config();
         if self.applied_theme.as_ref() != Some(&desired_theme) {
             self.applied_theme = Some(desired_theme.clone());
@@ -9482,9 +9664,9 @@ fn scene_row(
     let mut reordered_to = None;
     let mut actions_min_x: Option<f32> = None;
     let row_anim_id = ui.scope_id().with(("scene_anim", number, name));
-    let active_t = anim_t(ui.ctx(), row_anim_id.with("act"), active, 0.14);
+    let active_t = anim_t_ch(ui.ctx(), row_anim_id.with("act"), AnimChannel::HoverCard, active, 0.14);
     let prev_hover = ui.ctx().memory(|m| m.data.get_temp::<bool>(row_anim_id.with("hv"))).unwrap_or(false);
-    let hover_t = anim_t(ui.ctx(), row_anim_id.with("hov"), prev_hover && !active, 0.11);
+    let hover_t = anim_t_ch(ui.ctx(), row_anim_id.with("hov"), AnimChannel::HoverCard, prev_hover && !active, 0.11);
     let fill = lerp_color(
         lerp_color(pal().panel2, pal().btn_bg, hover_t * 0.7),
         pal().amber_row_bg,
@@ -9657,9 +9839,10 @@ fn pad_cell(
     let hovered = !dnd_hover && (response.hovered() || ui.rect_contains_pointer(rect));
     let pressed = response.is_pointer_button_down_on();
     let pad_anim_id = ui.scope_id().with(("pad_anim", &pad.track.id));
-    let hover_t = anim_t(ui.ctx(), pad_anim_id.with("hov"), hovered, 0.11);
-    let play_t = anim_t(ui.ctx(), pad_anim_id.with("play"), pad.playing, 0.14);
-    let press_t = anim_t(ui.ctx(), pad_anim_id.with("press"), pad.playing && pressed, 0.06);
+    let hover_t = anim_t_ch(ui.ctx(), pad_anim_id.with("hov"), AnimChannel::HoverCard, hovered, 0.11);
+    let play_t = anim_t_ch(ui.ctx(), pad_anim_id.with("play"), AnimChannel::HoverCard, pad.playing, 0.14);
+    let press_t = anim_t_ch(ui.ctx(), pad_anim_id.with("press"), AnimChannel::HoverCard, pad.playing && pressed, 0.06);
+    let glow_intensity = anim_intensity(AnimChannel::HoverCard);
 
     let idle_fill = lerp_color(pal().panel2, pal().btn_bg, hover_t * 0.85);
     let play_fill = lerp_color(pal().amber_playing_bg, pal().amber_playing_press, press_t);
@@ -9680,11 +9863,11 @@ fn pad_cell(
         lerp_color(base_border, pal().amber, play_t)
     };
     let painter = ui.painter();
-    if hover_t > 0.02 && !dnd_hover {
+    if hover_t > 0.02 && !dnd_hover && glow_intensity > 0.01 {
         painter.rect_stroke(
-            rect.expand(hover_t * 1.5),
+            rect.expand(hover_t * 1.5 * glow_intensity.min(1.5)),
             CornerRadius::same(theme::RADIUS_ROW + 1),
-            Stroke::new(1.0, pal().amber.gamma_multiply(hover_t * 0.30)),
+            Stroke::new(1.0, pal().amber.gamma_multiply((hover_t * 0.30 * glow_intensity).clamp(0.0, 0.6))),
             StrokeKind::Outside,
         );
     }
@@ -9753,7 +9936,7 @@ fn pad_cell(
     let mut hover_action = None;
     let strip_t = hover_t;
     if hovered && !matches!(pad.status, PadStatus::Error) {
-        let strip_offset_y = (1.0 - strip_t) * 4.0;
+        let strip_offset_y = (1.0 - strip_t) * 4.0 * glow_intensity.min(1.5);
         let strip_rect = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 8.0, rect.bottom() - 27.0 + strip_offset_y),
             egui::pos2(rect.right() - 8.0, rect.bottom() - 5.0 + strip_offset_y),
@@ -10060,7 +10243,7 @@ fn vu_meter_bar(ui: &mut Ui, width: f32, height: f32, peak: f32, clipping: bool)
     painter.rect_filled(rect, CornerRadius::same(2), pal().input_bg);
     let raw_norm = (peak / 1.1).clamp(0.0, 1.0);
     let meter_id = ui.scope_id().with(("vu_bar", (rect.min.x.round() as i32), (rect.min.y.round() as i32)));
-    let norm = anim_f(ui.ctx(), meter_id, raw_norm, 0.08).clamp(0.0, 1.0);
+    let norm = anim_f_ch(ui.ctx(), meter_id, AnimChannel::Meter, raw_norm, 0.08).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(2.0);
         let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
