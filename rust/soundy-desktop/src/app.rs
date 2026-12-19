@@ -2348,6 +2348,9 @@ impl SoundyApp {
         let Some(track) = self.track_index.get(track_id).cloned() else {
             return;
         };
+        if !self.prefs.allow_overlap && self.engine.active_count() > 0 {
+            self.engine.stop_all(0.03);
+        }
         let defaults = self
             .track_config
             .settings
@@ -3285,6 +3288,15 @@ impl SoundyApp {
 
             ui.menu_button("Sounds", |ui| {
                 if ui
+                    .checkbox(&mut self.prefs.allow_overlap, "Allow sounds to overlap")
+                    .on_hover_text("When unchecked, playing a sound stops any currently playing sounds")
+                    .changed()
+                {
+                    if self.persist_prefs {
+                        self.prefs.save();
+                    }
+                }
+                if ui
                     .checkbox(&mut self.prefs.double_tap_stop, "Double-tap playing pad to stop")
                     .changed()
                 {
@@ -3583,6 +3595,45 @@ impl SoundyApp {
                 .clicked()
             {
                 self.toggle_live_lock();
+            }
+
+            let overlap_btn = Button::new(
+                RichText::new(if self.prefs.allow_overlap {
+                    "Overlap: ON"
+                } else {
+                    "Overlap: OFF"
+                })
+                .size(11.0)
+                .strong()
+                .color(if self.prefs.allow_overlap { GREEN } else { pal().amber }),
+            )
+            .fill(if self.prefs.allow_overlap { GREEN_BG } else { pal().amber_chip_bg })
+            .stroke(Stroke::new(
+                1.0,
+                if self.prefs.allow_overlap {
+                    GREEN_BORDER
+                } else {
+                    pal().amber_chip_border
+                },
+            ))
+            .min_size(Vec2::new(0.0, 26.0));
+            if ui
+                .add(overlap_btn)
+                .on_hover_text("Toggle whether multiple sounds can overlap simultaneously (OFF = single sound at a time)")
+                .clicked()
+            {
+                self.prefs.allow_overlap = !self.prefs.allow_overlap;
+                if self.persist_prefs {
+                    self.prefs.save();
+                }
+                self.show_toast(
+                    if self.prefs.allow_overlap {
+                        "Overlap enabled (multiple sounds can layer)"
+                    } else {
+                        "Overlap disabled (single sound at a time)"
+                    },
+                    false,
+                );
             }
 
             let script_btn = Button::new(
@@ -9646,6 +9697,15 @@ impl SoundyApp {
                             .checkbox(
                                 &mut self.prefs.live_lock,
                                 "Live Lock (prevent editing, deleting, or drag-reordering during show)",
+                            )
+                            .changed()
+                        {
+                            save_prefs = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.allow_overlap,
+                                "Allow sounds to overlap (play multiple sounds simultaneously; uncheck for single-sound mode)",
                             )
                             .changed()
                         {

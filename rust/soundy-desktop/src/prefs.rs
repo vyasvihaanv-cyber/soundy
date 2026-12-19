@@ -422,6 +422,8 @@ pub struct Prefs {
     pub crossfade_secs: f32,
     #[serde(default)]
     pub live_lock: bool,
+    #[serde(default = "default_true")]
+    pub allow_overlap: bool,
     #[serde(default)]
     pub double_tap_stop: bool,
     #[serde(default)]
@@ -491,6 +493,7 @@ impl Default for Prefs {
             panic_fade: default_panic_fade(),
             crossfade_secs: default_crossfade(),
             live_lock: false,
+            allow_overlap: true,
             double_tap_stop: false,
             script_pdf_path: None,
             shortcuts: ShortcutMap::default(),
@@ -737,5 +740,6 @@ mod tests {
         assert_eq!(legacy.gestures.swipe_left, super::GestureAction::NextScene);
         assert_eq!(legacy.gestures.swipe_right, super::GestureAction::PrevScene);
         assert_eq!(legacy.pre_show_checklist.len(), 5);
+        assert!(legacy.allow_overlap);
     }
 }
