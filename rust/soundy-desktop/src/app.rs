@@ -3126,12 +3126,17 @@ impl SoundyApp {
             });
     }
 
-    fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn unified_toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let active_scene = self.active_scene().cloned();
         let has_active_scene = active_scene.is_some();
         let has_custom_order = !self.track_config.order.is_empty();
+        let usb_active = self.usb_snapshot.active_count();
+        let usb_devices = self.usb_snapshot.devices.len();
+        let active_playing = self.engine.active_count();
 
-        egui::MenuBar::new().ui(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+        ui.horizontal_wrapped(|ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Import .zip...   Ctrl+O").clicked() {
                     self.pick_zip_files();
@@ -3457,27 +3462,8 @@ impl SoundyApp {
                 }
             });
 
-            if ui.available_width() > 360.0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new("Right-click scenes & pads to rename, edit or rearrange")
-                                .size(10.0)
-                                .color(pal().dim2),
-                        )
-                        .truncate(),
-                    );
-                });
-            }
-        });
-    }
+            ui.separator();
 
-    fn action_toolbar(&mut self, ui: &mut Ui) {
-        let usb_active = self.usb_snapshot.active_count();
-        let usb_devices = self.usb_snapshot.devices.len();
-        let active_playing = self.engine.active_count();
-
-        ui.horizontal_wrapped(|ui| {
             if ui.add(small_primary_button(&format!("{} Scene", icons::ADD))).clicked() {
                 self.open_scene_editor(None);
             }
@@ -10612,25 +10598,15 @@ impl eframe::App for SoundyApp {
             self.request_state();
         }
 
-        egui::Panel::top("menubar")
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(pal().bg)
-                    .stroke(Stroke::new(1.0, pal().line))
-                    .inner_margin(Margin::symmetric(10, 3)),
-            )
-            .show(ui, |ui| self.menu_bar(ui, &ctx));
-
         egui::Panel::top("toolbar")
             .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(pal().bg)
                     .stroke(Stroke::new(1.0, pal().line))
-                    .inner_margin(Margin::symmetric(12, 5)),
+                    .inner_margin(Margin::symmetric(12, 6)),
             )
-            .show(ui, |ui| self.action_toolbar(ui));
+            .show(ui, |ui| self.unified_toolbar(ui, &ctx));
 
         egui::Panel::top("topbar")
             .show_separator_line(false)
