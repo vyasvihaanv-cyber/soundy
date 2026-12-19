@@ -70,7 +70,7 @@
       font: inherit;
       color: inherit;
       cursor: pointer;
-      border-radius: 8px;
+      border-radius: 12px;
       border: 1px solid var(--line2);
       background: var(--btn-bg);
       transition: background .12s, border-color .12s, transform .08s, opacity .12s;
@@ -78,6 +78,13 @@
     button:hover:not(:disabled) { background: var(--btn-hover); }
     button:active:not(:disabled) { transform: scale(.98); }
     button:disabled { opacity: .45; cursor: not-allowed; }
+    .mi {
+      width: 16px;
+      height: 16px;
+      flex: none;
+      fill: currentColor;
+      vertical-align: -3px;
+    }
     [hidden] { display: none !important; }
 
     /* ---- Top bar ---- */
@@ -86,8 +93,8 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 10px 12px;
-      border-radius: 12px;
+      padding: 10px 14px;
+      border-radius: 18px;
       border: 1px solid var(--line);
       background: var(--topbar);
       min-width: 0;
@@ -171,15 +178,15 @@
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 6px;
-      padding: 4px;
-      border-radius: 11px;
+      padding: 5px;
+      border-radius: 20px;
       border: 1px solid var(--line);
       background: var(--topbar);
     }
     .tab-btn {
-      min-height: 38px;
+      min-height: 40px;
       padding: 6px 12px;
-      border-radius: 8px;
+      border-radius: 16px;
       border: 1px solid transparent;
       background: transparent;
       color: var(--dim);
@@ -200,8 +207,8 @@
       color: var(--text);
     }
     .tab-pill {
-      padding: 2px 6px;
-      border-radius: 8px;
+      padding: 2px 7px;
+      border-radius: 999px;
       background: var(--amber-chip-bg);
       border: 1px solid var(--amber-chip-border);
       color: var(--amber);
@@ -213,8 +220,8 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 8px 10px;
-      border-radius: 12px;
+      padding: 10px 12px;
+      border-radius: 18px;
       border: 1px solid var(--line);
       background: var(--panel);
       min-width: 0;
@@ -261,10 +268,10 @@
 
     /* ---- Panels ---- */
     .panel {
-      border-radius: 12px;
+      border-radius: 18px;
       border: 1px solid var(--line);
       background: var(--panel);
-      padding: 13px 14px;
+      padding: 14px 15px;
       min-width: 0;
     }
     .row-between {
@@ -921,22 +928,24 @@
 
     <nav id="tabBar" class="tabs" hidden>
       <button id="tabMixer" class="tab-btn active" type="button">
+        <svg class="mi" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
         <span>Mixer</span>
         <span id="tabLiveBadge" class="tab-pill" hidden>0</span>
       </button>
       <button id="tabPads" class="tab-btn" type="button">
+        <svg class="mi" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v4c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2zm10 0v4c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2h-4c-1.1 0-2 .9-2 2zM3 15v4c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2v-4c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2zm10 0v4c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2v-4c0-1.1-.9-2-2-2h-4c-1.1 0-2 .9-2 2z"/></svg>
         <span>Pads &amp; Scenes</span>
         <span id="tabLibBadge" class="tab-pill">0</span>
       </button>
     </nav>
 
     <section id="transportBar" class="transport-bar" hidden>
-      <button id="prevSceneBtn" class="btn-cue-nav" type="button">&lsaquo; Prev</button>
+      <button id="prevSceneBtn" class="btn-cue-nav" type="button"><svg class="mi" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg> Prev</button>
       <div class="cue-center">
         <span id="cueActiveName" class="cue-active">All sounds</span>
         <span id="cueSubLabel" class="cue-sub">Ready</span>
       </div>
-      <button id="nextSceneBtn" class="btn-cue-nav btn-cue-next" type="button">NEXT &rsaquo;</button>
+      <button id="nextSceneBtn" class="btn-cue-nav btn-cue-next" type="button">NEXT <svg class="mi" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
     </section>
 
     <div id="mixerView">
@@ -978,7 +987,7 @@
       <section class="panel pad-controls">
         <div class="search-row">
           <input id="padSearch" class="search-input" type="search" placeholder="Filter sounds or hotkeys...">
-          <button id="refreshLibBtn" class="btn-refresh" type="button">Refresh</button>
+          <button id="refreshLibBtn" class="btn-refresh" type="button"><svg class="mi" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg> Refresh</button>
         </div>
         <div id="sceneStrip" class="scene-strip"></div>
         <div id="padGrid" class="pad-grid"></div>

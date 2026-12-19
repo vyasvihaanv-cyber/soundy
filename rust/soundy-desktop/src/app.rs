@@ -17,10 +17,10 @@ use qrcode::{Color as QrColor, QrCode};
 use soundy_core::bt_proto::BtStatusSummary;
 use soundy_core::midi_proto::{MidiPacket, MidiStatusSummary};
 use soundy_core::{
-    clean_hotkey, clean_name, natural_cmp, now_ms, random_hex, theme, AddressInfo, DesktopState,
-    DuckRole, EqSettings, InfoResponse, LibraryResponse, MixerCommand, MixerPermission,
-    NextSceneState, PadCategory, PairingResponse, Scene, SceneState, ScriptCue, ThemeConfig,
-    ThemePalette, ThemePreset, Track, TrackBookmark, TrackConfig, TrackDefaults,
+    clean_hotkey, clean_name, icons, natural_cmp, now_ms, random_hex, theme, AddressInfo,
+    DesktopState, DuckRole, EqSettings, InfoResponse, LibraryResponse, MixerCommand,
+    MixerPermission, NextSceneState, PadCategory, PairingResponse, Scene, SceneState, ScriptCue,
+    ThemeConfig, ThemePalette, ThemePreset, Track, TrackBookmark, TrackConfig, TrackDefaults,
     TrackEditRequest, TrackState, UpdateCheck,
 };
 
@@ -284,6 +284,17 @@ impl SettingsTab {
             SettingsTab::Shortcuts => "Shortcuts",
             SettingsTab::Access => "Access & Phone",
             SettingsTab::Midi => "MIDI",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            SettingsTab::General => icons::TUNE,
+            SettingsTab::Audio => icons::GRAPHIC_EQ,
+            SettingsTab::Appearance => icons::PALETTE,
+            SettingsTab::Shortcuts => icons::KEYBOARD,
+            SettingsTab::Access => icons::QR_CODE,
+            SettingsTab::Midi => icons::PIANO,
         }
     }
 }
@@ -3467,36 +3478,34 @@ impl SoundyApp {
         let active_playing = self.engine.active_count();
 
         ui.horizontal_wrapped(|ui| {
-            if ui.add(small_primary_button("+ Scene")).clicked() {
+            if ui.add(small_primary_button(&format!("{} Scene", icons::ADD))).clicked() {
                 self.open_scene_editor(None);
             }
+            let zip_lbl = if self.importing {
+                "Importing...".to_string()
+            } else {
+                format!("{} Import .zip", icons::FOLDER_ZIP)
+            };
             if ui
-                .add_enabled(
-                    !self.importing,
-                    small_button(if self.importing {
-                        "Importing..."
-                    } else {
-                        "Import .zip"
-                    }),
-                )
+                .add_enabled(!self.importing, small_button(&zip_lbl))
                 .clicked()
             {
                 self.pick_zip_files();
             }
-            if ui.add(small_button("Refresh")).clicked() {
+            if ui.add(small_button(&format!("{} Refresh", icons::REFRESH))).clicked() {
                 self.net.refresh_library();
                 self.show_toast("Refreshing library...", false);
             }
-            if ui.add(small_button("Open folder")).clicked() {
+            if ui.add(small_button(&format!("{} Folder", icons::FOLDER_OPEN))).clicked() {
                 self.net.reveal();
             }
 
             let usb_text = if usb_active > 0 {
-                format!("USB: {usb_active} linked")
+                format!("{} USB: {usb_active}", icons::USB)
             } else if usb_devices > 0 {
-                format!("USB ({usb_devices})")
+                format!("{} USB ({usb_devices})", icons::USB)
             } else {
-                "USB Phone".to_string()
+                format!("{} USB", icons::USB)
             };
             let usb_btn = Button::new(
                 RichText::new(usb_text).size(11.0).color(if usb_active > 0 {
@@ -3512,16 +3521,17 @@ impl SoundyApp {
                 1.0,
                 if usb_active > 0 { GREEN_BORDER } else { pal().line2 },
             ))
-            .min_size(Vec2::new(0.0, 26.0));
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui.add(usb_btn).clicked() {
                 self.open_usb();
             }
 
             let bt_connected = self.bt_summary.connected_clients;
             let bt_text = if bt_connected > 0 {
-                format!("BT: {bt_connected} linked")
+                format!("{} BT: {bt_connected}", icons::BLUETOOTH)
             } else {
-                "Bluetooth".to_string()
+                format!("{} Bluetooth", icons::BLUETOOTH)
             };
             let bt_btn = Button::new(
                 RichText::new(bt_text).size(11.0).color(if bt_connected > 0 {
@@ -3535,7 +3545,8 @@ impl SoundyApp {
                 1.0,
                 if bt_connected > 0 { GREEN_BORDER } else { pal().line2 },
             ))
-            .min_size(Vec2::new(0.0, 26.0));
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui.add(bt_btn).clicked() {
                 self.bt_open = true;
                 if let Some(bt) = &self.bt {
@@ -3544,40 +3555,46 @@ impl SoundyApp {
                 self.net.fetch_addresses();
             }
 
-            let pair_btn = Button::new(RichText::new("Phone / WebUI").size(11.0).strong().color(pal().amber))
-                .fill(pal().amber_chip_bg)
-                .stroke(Stroke::new(1.0, pal().amber_chip_border))
-                .min_size(Vec2::new(0.0, 26.0));
+            let pair_btn = Button::new(
+                RichText::new(format!("{} Phone / WebUI", icons::QR_CODE))
+                    .size(11.0)
+                    .strong()
+                    .color(pal().amber),
+            )
+            .fill(pal().amber_chip_bg)
+            .stroke(Stroke::new(1.0, pal().amber_chip_border))
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui.add(pair_btn).clicked() {
                 self.open_pair();
             }
 
             let audio_label = if self.engine.cue_available {
-                "Audio & PFL"
+                format!("{} Audio & PFL", icons::HEADPHONES)
             } else {
-                "Audio setup"
+                format!("{} Audio", icons::HEADPHONES)
             };
-            if ui.add(small_button(audio_label)).clicked() {
+            if ui.add(small_button(&audio_label)).clicked() {
                 self.open_audio_settings();
             }
-            if ui.add(small_button("Diagnostics")).clicked() {
+            if ui.add(small_button(&format!("{} Diagnostics", icons::FACT_CHECK))).clicked() {
                 self.open_diagnostics();
             }
-            if ui.add(small_button("Sound Check")).clicked() {
+            if ui.add(small_button(&format!("{} Sound Check", icons::GRAPHIC_EQ))).clicked() {
                 self.open_sound_check();
             }
-            if ui.add(small_button("Themes")).clicked() {
+            if ui.add(small_button(&format!("{} Themes", icons::PALETTE))).clicked() {
                 self.themes_open = true;
             }
-            if ui.add(small_button("Settings")).clicked() {
+            if ui.add(small_button(&format!("{} Settings", icons::SETTINGS))).clicked() {
                 self.open_settings(SettingsTab::General);
             }
 
             let lock_btn = Button::new(
                 RichText::new(if self.prefs.live_lock {
-                    "LOCKED"
+                    format!("{} LOCKED", icons::LOCK)
                 } else {
-                    "Live Lock"
+                    format!("{} Live Lock", icons::LOCK_OPEN)
                 })
                 .size(11.0)
                 .strong()
@@ -3588,7 +3605,8 @@ impl SoundyApp {
                 1.0,
                 if self.prefs.live_lock { pal().amber } else { pal().line2 },
             ))
-            .min_size(Vec2::new(0.0, 26.0));
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui
                 .add(lock_btn)
                 .on_hover_text("Protect scenes & sounds from accidental edits or dragging (Ctrl+L)")
@@ -3599,9 +3617,9 @@ impl SoundyApp {
 
             let overlap_btn = Button::new(
                 RichText::new(if self.prefs.allow_overlap {
-                    "Overlap: ON"
+                    format!("{} Overlap: ON", icons::LAYERS)
                 } else {
-                    "Overlap: OFF"
+                    format!("{} Overlap: OFF", icons::MUSIC_NOTE)
                 })
                 .size(11.0)
                 .strong()
@@ -3616,7 +3634,8 @@ impl SoundyApp {
                     pal().amber_chip_border
                 },
             ))
-            .min_size(Vec2::new(0.0, 26.0));
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui
                 .add(overlap_btn)
                 .on_hover_text("Toggle whether multiple sounds can overlap simultaneously (OFF = single sound at a time)")
@@ -3638,9 +3657,9 @@ impl SoundyApp {
 
             let script_btn = Button::new(
                 RichText::new(if self.script_open {
-                    "Script & PDF: ON"
+                    format!("{} Script: ON", icons::PICTURE_AS_PDF)
                 } else {
-                    "Script & PDF"
+                    format!("{} Script", icons::PICTURE_AS_PDF)
                 })
                 .size(11.0)
                 .strong()
@@ -3651,7 +3670,8 @@ impl SoundyApp {
                 1.0,
                 if self.script_open { pal().amber_chip_border } else { pal().line2 },
             ))
-            .min_size(Vec2::new(0.0, 26.0));
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui.add(script_btn).clicked() {
                 self.script_open = !self.script_open;
             }
@@ -3796,8 +3816,8 @@ impl SoundyApp {
             text_painter.text(
                 egui::pos2(go_rect.center().x, go_rect.top() + 6.0),
                 Align2::CENTER_TOP,
-                "NEXT",
-                FontId::proportional(17.5),
+                format!("{}  NEXT", icons::SKIP_NEXT),
+                FontId::proportional(17.0),
                 pal().amber_dark,
             );
             text_painter.text(
@@ -3811,17 +3831,18 @@ impl SoundyApp {
                 self.next_scene();
             }
 
-            if secondary_button(ui, "Prev").clicked() {
+            if secondary_button(ui, &format!("{} Prev", icons::SKIP_PREV)).clicked() {
                 self.previous_scene();
             }
             let xfade_btn = Button::new(
-                RichText::new("X-Fade")
+                RichText::new(format!("{} X-Fade", icons::SWAP_HORIZ))
                     .size(11.5)
                     .strong()
                     .color(pal().amber),
             )
             .fill(pal().amber_chip_bg)
             .stroke(Stroke::new(1.0, pal().amber_chip_border))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(Vec2::new(0.0, 36.0));
             if ui
                 .add_enabled(!self.scenes.is_empty(), xfade_btn)
@@ -3834,20 +3855,26 @@ impl SoundyApp {
                 self.crossfade_next(None);
             }
             let panic_button = Button::new(
-                RichText::new("PANIC  Esc")
+                RichText::new(format!("{} PANIC  Esc", icons::FLASH_ON))
                     .size(11.5)
                     .strong()
                     .color(RED_SOFT),
             )
             .fill(RED_BG)
             .stroke(Stroke::new(1.0, RED_BORDER))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(Vec2::new(0.0, 36.0));
             if ui.add(panic_button).clicked() {
                 self.panic();
             }
 
             ui.add_space(4.0);
-            ui.add(Label::new(RichText::new("MASTER").size(10.0).strong().color(pal().dim)));
+            ui.add(Label::new(
+                RichText::new(format!("{} MASTER", icons::VOLUME_UP))
+                    .size(10.0)
+                    .strong()
+                    .color(pal().dim),
+            ));
             let mut master = self.master.clamp(0.0, 1.0);
             let fader_w = if ui.available_width() > 430.0 {
                 122.0
@@ -3877,13 +3904,18 @@ impl SoundyApp {
                 .color(pal().amber),
             ));
             let m_mute_btn = Button::new(
-                RichText::new(if self.engine.master_muted { "UNMUTE" } else { "MUTE" })
-                    .size(10.0)
-                    .strong()
-                    .color(if self.engine.master_muted { pal().amber_dark } else { pal().text }),
+                RichText::new(if self.engine.master_muted {
+                    format!("{} UNMUTE", icons::VOLUME_UP)
+                } else {
+                    format!("{} MUTE", icons::VOLUME_OFF)
+                })
+                .size(10.0)
+                .strong()
+                .color(if self.engine.master_muted { pal().amber_dark } else { pal().text }),
             )
             .fill(if self.engine.master_muted { pal().amber } else { pal().btn_bg })
             .stroke(Stroke::new(1.0, if self.engine.master_muted { pal().amber } else { pal().line2 }))
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add(m_mute_btn).clicked() {
                 self.set_master_muted(!self.engine.master_muted);
@@ -3935,26 +3967,29 @@ impl SoundyApp {
                 let mut import = false;
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let sc_zip_lbl = if self.importing {
+                            "Importing...".to_string()
+                        } else {
+                            format!("{} .zip", icons::FOLDER_ZIP)
+                        };
                         if ui
-                            .add_enabled(
-                                !self.importing,
-                                small_button(if self.importing {
-                                    "Importing..."
-                                } else {
-                                    "Import .zip"
-                                }),
-                            )
+                            .add_enabled(!self.importing, small_button(&sc_zip_lbl))
                             .clicked()
                         {
                             import = true;
                         }
-                        if ui.add(small_primary_button("+ Scene")).clicked() {
+                        if ui.add(small_primary_button(&format!("{} Scene", icons::ADD))).clicked() {
                             new_scene = true;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
-                                Label::new(RichText::new("SCENES").size(10.5).strong().color(pal().dim))
-                                    .truncate(),
+                                Label::new(
+                                    RichText::new(format!("{} SCENES", icons::QUEUE_MUSIC))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(pal().dim),
+                                )
+                                .truncate(),
                             );
                         });
                     });
@@ -4361,7 +4396,12 @@ impl SoundyApp {
                         } else {
                             self.prefs.pad_grid.columns.to_string()
                         };
-                        let grid_lbl = format!("Grid: {}·{}", self.prefs.pad_grid.density.label(), cols_txt);
+                        let grid_lbl = format!(
+                            "{} {}·{}",
+                            icons::GRID_VIEW,
+                            self.prefs.pad_grid.density.label(),
+                            cols_txt
+                        );
                         ui.menu_button(grid_lbl, |ui| {
                             ui.label(RichText::new("Pad Density").size(10.5).strong().color(pal().dim));
                             for d in PadDensity::ALL {
@@ -5000,7 +5040,10 @@ impl SoundyApp {
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(Label::new(
-                                RichText::new("NOW PLAYING").size(10.5).strong().color(pal().dim),
+                                RichText::new(format!("{} NOW PLAYING", icons::EQUALIZER))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(pal().dim),
                             ));
                         });
                     });
@@ -5196,7 +5239,7 @@ impl SoundyApp {
                                                         .unwrap_or(false);
                                                     let eq_open = self.quick_eq_iid == Some(row.iid);
                                                     let eq_btn = Button::new(
-                                                        RichText::new("EQ")
+                                                        RichText::new(format!("{} EQ", icons::EQUALIZER))
                                                             .size(9.0)
                                                             .strong()
                                                             .color(if track_eq_on || eq_open {
@@ -5211,17 +5254,21 @@ impl SoundyApp {
                                                         pal().btn_bg
                                                     })
                                                     .stroke(Stroke::new(1.0, pal().line2))
-                                                    .min_size(Vec2::new(28.0, 18.0));
+                                                    .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+                                                    .min_size(Vec2::new(34.0, 20.0));
                                                     if ui.add(eq_btn).on_hover_text("Toggle live 3-Band EQ").clicked() {
                                                         actions.push(LiveAction::ToggleQuickEq(row.iid));
                                                     }
                                                     if row.duration > 0.0 {
                                                         let bm_btn = Button::new(
-                                                            RichText::new("+ BM").size(9.0).color(pal().dim),
+                                                            RichText::new(format!("{} BM", icons::BOOKMARK_ADD))
+                                                                .size(9.0)
+                                                                .color(pal().dim),
                                                         )
                                                         .fill(pal().btn_bg)
                                                         .stroke(Stroke::new(1.0, pal().line2))
-                                                        .min_size(Vec2::new(34.0, 18.0));
+                                                        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+                                                        .min_size(Vec2::new(36.0, 20.0));
                                                         if ui
                                                             .add(bm_btn)
                                                             .on_hover_text("Drop timestamp bookmark here")
@@ -9625,10 +9672,16 @@ impl SoundyApp {
                     let fill = lerp_color(pal().btn_bg, pal().amber_chip_bg, sel_t);
                     let stroke = lerp_color(pal().line2, pal().amber, sel_t);
                     let txt_col = lerp_color(pal().text, pal().amber, sel_t);
-                    let btn = Button::new(RichText::new(tab.label()).size(11.5).strong().color(txt_col))
-                        .fill(fill)
-                        .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, stroke))
-                        .min_size(Vec2::new(0.0, 28.0));
+                    let btn = Button::new(
+                        RichText::new(format!("{} {}", tab.icon(), tab.label()))
+                            .size(11.5)
+                            .strong()
+                            .color(txt_col),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, stroke))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                    .min_size(Vec2::new(0.0, 29.0));
                     if ui.add(btn).clicked() {
                         self.settings_tab = tab;
                         if tab == SettingsTab::Audio && self.settings_devices.is_empty() {
@@ -10830,20 +10883,21 @@ fn scene_row(
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((first, last)) = actions {
-                        let del_r = mini_action_button(ui, "x", if active { RED } else { pal().dim2 })
+                        let del_r = mini_action_button(ui, icons::CLOSE, if active { RED } else { pal().dim2 })
                             .on_hover_text("Delete scene");
                         if del_r.clicked() {
                             action = Some(RowActionKind::Delete);
                         }
-                        let edit_r = mini_action_button(ui, "E", pal().dim).on_hover_text("Edit scene");
+                        let edit_r = mini_action_button(ui, icons::EDIT, pal().dim).on_hover_text("Edit scene");
                         if edit_r.clicked() {
                             action = Some(RowActionKind::Edit);
                         }
                         let down_r = ui
                             .add_enabled(
                                 !last,
-                                Button::new(RichText::new("v").size(10.0))
-                                    .min_size(Vec2::new(20.0, 20.0))
+                                Button::new(RichText::new(icons::ARROW_DOWN).size(11.0))
+                                    .min_size(Vec2::new(22.0, 22.0))
+                                    .corner_radius(CornerRadius::same(8))
                                     .fill(pal().btn_bg)
                                     .stroke(Stroke::new(1.0, pal().line)),
                             )
@@ -10854,8 +10908,9 @@ fn scene_row(
                         let up_r = ui
                             .add_enabled(
                                 !first,
-                                Button::new(RichText::new("^").size(10.0))
-                                    .min_size(Vec2::new(20.0, 20.0))
+                                Button::new(RichText::new(icons::ARROW_UP).size(11.0))
+                                    .min_size(Vec2::new(22.0, 22.0))
+                                    .corner_radius(CornerRadius::same(8))
                                     .fill(pal().btn_bg)
                                     .stroke(Stroke::new(1.0, pal().line)),
                             )
@@ -11532,6 +11587,7 @@ fn secondary_button(ui: &mut Ui, text: &str) -> egui::Response {
         Button::new(RichText::new(text).size(11.5).color(pal().text))
             .fill(pal().btn_bg)
             .stroke(Stroke::new(1.0, pal().line2))
+            .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(Vec2::new(0.0, 36.0)),
     )
 }
@@ -11540,27 +11596,31 @@ fn small_button(text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_string()).size(11.0).color(pal().text))
         .fill(pal().btn_bg)
         .stroke(Stroke::new(1.0, pal().line2))
-        .min_size(Vec2::new(0.0, 26.0))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+        .min_size(Vec2::new(0.0, 27.0))
 }
 
 fn small_primary_button(text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_string()).size(11.0).strong().color(pal().amber_dark))
         .fill(pal().amber)
         .stroke(Stroke::NONE)
-        .min_size(Vec2::new(0.0, 26.0))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+        .min_size(Vec2::new(0.0, 27.0))
 }
 
 fn primary_button(text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_string()).size(12.0).strong().color(pal().amber_dark))
         .fill(pal().amber)
         .stroke(Stroke::NONE)
-        .min_size(Vec2::new(0.0, 32.0))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+        .min_size(Vec2::new(0.0, 34.0))
 }
 
 fn mini_action_button(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     ui.add(
-        Button::new(RichText::new(text).size(10.0).color(color))
-            .min_size(Vec2::new(20.0, 20.0))
+        Button::new(RichText::new(text).size(11.0).color(color))
+            .min_size(Vec2::new(22.0, 22.0))
+            .corner_radius(CornerRadius::same(8))
             .fill(pal().btn_bg)
             .stroke(Stroke::new(1.0, pal().line)),
     )
@@ -11664,7 +11724,7 @@ fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
     let resolved = cfg.resolve();
     set_ui_palette(&resolved);
     let p = pal();
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(theme::RADIUS_CONTROL);
     let mut visuals = if p.is_light {
         egui::Visuals::light()
     } else {
@@ -11673,8 +11733,8 @@ fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
     visuals.panel_fill = p.bg;
     visuals.window_fill = p.panel;
     visuals.window_stroke = Stroke::new(1.0, p.line2);
-    visuals.window_corner_radius = CornerRadius::same(14);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(theme::RADIUS_PANEL);
+    visuals.menu_corner_radius = CornerRadius::same(theme::RADIUS_CARD);
     visuals.extreme_bg_color = p.input_bg;
     visuals.faint_bg_color = p.panel2;
     visuals.error_fg_color = RED;
@@ -11722,11 +11782,24 @@ fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
 }
 
 fn configure_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "material_icons_round".to_owned(),
+        egui::FontData::from_static(icons::MATERIAL_ICONS_ROUND_OTF).into(),
+    );
+    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        prop.push("material_icons_round".to_owned());
+    }
+    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        mono.push("material_icons_round".to_owned());
+    }
+    ctx.set_fonts(fonts);
+
     apply_theme_config(ctx, &ThemeConfig::default());
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
-        style.spacing.window_margin = Margin::same(14);
+        style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.window_margin = Margin::same(16);
         style.text_styles.insert(
             TextStyle::Body,
             FontId::proportional(12.5),

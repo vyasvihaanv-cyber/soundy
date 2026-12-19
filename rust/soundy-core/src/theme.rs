@@ -139,36 +139,53 @@ impl ThemePalette {
 
         let (topbar, panel2, input_bg, btn_bg, btn_hover, btn_active, line, line2, line_hover, text, dim, dim2) =
             if is_light {
+                // Material You (M3) light tonal surface containers tinted by dynamic accent
+                let surf_low = mix_rgb(mix_rgb(panel, [0xe2, 0xe8, 0xf0], 0.30), accent, 0.04);
+                let surf_high = mix_rgb(mix_rgb(panel, [0xe8, 0xed, 0xf3], 0.52), accent, 0.06);
+                let surf_highest = mix_rgb(mix_rgb(panel, [0xdc, 0xe3, 0xec], 0.62), accent, 0.08);
                 (
-                    mix_rgb(panel, [0xe2, 0xe8, 0xf0], 0.35),
-                    mix_rgb(panel, [0xe8, 0xed, 0xf3], 0.55),
-                    mix_rgb(bg, [0xe2, 0xe8, 0xf0], 0.45),
-                    mix_rgb(panel, [0xdc, 0xe3, 0xec], 0.65),
-                    mix_rgb(panel, [0xcf, 0xd8, 0xe4], 0.78),
-                    mix_rgb(panel, [0xc2, 0xcc, 0xda], 0.85),
-                    mix_rgb(panel, [0x94, 0xa3, 0xb8], 0.36),
-                    mix_rgb(panel, [0x64, 0x74, 0x8b], 0.42),
-                    mix_rgb(panel, [0x47, 0x55, 0x69], 0.55),
-                    [0x0f, 0x17, 0x2a],
-                    [0x47, 0x55, 0x69],
-                    [0x64, 0x74, 0x8b],
+                    surf_low,
+                    surf_high,
+                    mix_rgb(mix_rgb(bg, [0xe2, 0xe8, 0xf0], 0.42), accent, 0.04),
+                    surf_highest,
+                    mix_rgb(surf_highest, accent, 0.10),
+                    mix_rgb(surf_highest, accent, 0.18),
+                    mix_rgb(mix_rgb(panel, [0x94, 0xa3, 0xb8], 0.34), accent, 0.10),
+                    mix_rgb(mix_rgb(panel, [0x64, 0x74, 0x8b], 0.40), accent, 0.14),
+                    mix_rgb(mix_rgb(panel, [0x47, 0x55, 0x69], 0.52), accent, 0.18),
+                    [0x12, 0x16, 0x20],
+                    [0x49, 0x54, 0x66],
+                    [0x67, 0x72, 0x84],
                 )
             } else {
+                // Material You (M3) dark tonal surface containers tinted subtly by accent
                 let hc = cfg.preset == ThemePreset::HighContrastStage && cfg.custom_panel.is_none();
                 let contrast_white = [0xff, 0xff, 0xff];
+                let tint = if hc { 0.03 } else { 0.055 };
+                let surf_low = mix_rgb(mix_rgb(bg, panel, 0.52), accent, tint * 0.75);
+                let surf_high = mix_rgb(
+                    mix_rgb(panel, contrast_white, if hc { 0.08 } else { 0.045 }),
+                    accent,
+                    tint,
+                );
+                let surf_highest = mix_rgb(
+                    mix_rgb(panel, contrast_white, if hc { 0.12 } else { 0.075 }),
+                    accent,
+                    tint * 1.25,
+                );
                 (
-                    mix_rgb(bg, panel, 0.45),
-                    mix_rgb(panel, contrast_white, if hc { 0.08 } else { 0.04 }),
-                    mix_rgb(bg, panel, 0.25),
-                    mix_rgb(panel, contrast_white, 0.07),
-                    mix_rgb(panel, contrast_white, 0.13),
-                    mix_rgb(panel, contrast_white, 0.18),
-                    if hc { mix_rgb(panel, accent, 0.35) } else { mix_rgb(panel, contrast_white, 0.10) },
-                    if hc { mix_rgb(panel, accent, 0.55) } else { mix_rgb(panel, contrast_white, 0.17) },
-                    mix_rgb(panel, contrast_white, 0.27),
-                    [0xee, 0xf2, 0xf7],
-                    if hc { [0xb8, 0xc2, 0xd0] } else { [0x8e, 0x98, 0xa6] },
-                    [0x63, 0x6d, 0x7a],
+                    surf_low,
+                    surf_high,
+                    mix_rgb(mix_rgb(bg, panel, 0.28), accent, tint * 0.5),
+                    surf_highest,
+                    mix_rgb(mix_rgb(panel, contrast_white, 0.13), accent, tint * 1.5),
+                    mix_rgb(mix_rgb(panel, contrast_white, 0.18), accent, tint * 1.9),
+                    if hc { mix_rgb(panel, accent, 0.35) } else { mix_rgb(mix_rgb(panel, contrast_white, 0.10), accent, 0.08) },
+                    if hc { mix_rgb(panel, accent, 0.55) } else { mix_rgb(mix_rgb(panel, contrast_white, 0.17), accent, 0.12) },
+                    mix_rgb(mix_rgb(panel, contrast_white, 0.26), accent, 0.18),
+                    [0xef, 0xf2, 0xf7],
+                    if hc { [0xb8, 0xc2, 0xd0] } else { [0x91, 0x9b, 0xaa] },
+                    [0x66, 0x70, 0x7e],
                 )
             };
 
@@ -258,11 +275,12 @@ pub const GREEN_BORDER: Rgb = [0x2d, 0x6b, 0x4d];
 pub const MASTER_DEFAULT: f32 = 0.8;
 pub const TRACK_GAIN_MAX: f32 = 1.5;
 
-pub const RADIUS_PANEL: u8 = 14;
-pub const RADIUS_CARD: u8 = 12;
-pub const RADIUS_ROW: u8 = 10;
-pub const RADIUS_CONTROL: u8 = 8;
-pub const RADIUS_PILL: u8 = 12;
+// Material You (M3) shape tokens: ExtraLarge / Large / Medium / Control / Full Pill
+pub const RADIUS_PANEL: u8 = 20;
+pub const RADIUS_CARD: u8 = 16;
+pub const RADIUS_ROW: u8 = 14;
+pub const RADIUS_CONTROL: u8 = 12;
+pub const RADIUS_PILL: u8 = 20;
 
 /// Uniform display formatter for duration/position shared across clients.
 pub fn format_time_secs(seconds: f32) -> String {

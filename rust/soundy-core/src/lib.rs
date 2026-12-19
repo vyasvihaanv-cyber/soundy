@@ -8,6 +8,7 @@
 pub mod bt_proto;
 pub mod cues;
 pub mod discovery;
+pub mod icons;
 pub mod import;
 pub mod library;
 pub mod midi_proto;

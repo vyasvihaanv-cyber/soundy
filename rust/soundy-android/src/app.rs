@@ -9,7 +9,7 @@ use eframe::egui::{
 use soundy_core::bt_proto::BtDeviceInfo;
 use soundy_core::midi_proto::MidiStatusSummary;
 use soundy_core::{
-    is_newer_version, theme, DesktopState, InfoResponse, MixerCommand, MixerPermission,
+    icons, is_newer_version, theme, DesktopState, InfoResponse, MixerCommand, MixerPermission,
     PadCategory, Scene, ThemeConfig, ThemePalette, ThemePreset, Track, TrackConfig, TrackState,
     UpdateCheck,
 };
@@ -467,7 +467,7 @@ impl MixerApp {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         status_pill(ui, dot, label);
-                        if ui.add(small_button("Theme")).clicked() {
+                        if ui.add(small_button(&format!("{} Theme", icons::PALETTE))).clicked() {
                             self.theme_open = true;
                         }
                     });
@@ -929,19 +929,20 @@ impl MixerApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let next_btn = Button::new(
-                            RichText::new(format!("NEXT: {}", shorten(&next_name, 14)))
+                            RichText::new(format!("{} NEXT: {}", icons::SKIP_NEXT, shorten(&next_name, 13)))
                                 .size(12.0)
                                 .strong()
                                 .color(pal().amber_dark),
                         )
                         .fill(pal().amber)
                         .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
                         .min_size(Vec2::new(0.0, 36.0));
                         if ui.add_enabled(can_trig, next_btn).clicked() {
                             self.send(MixerCommand::NextScene);
                         }
                         if ui
-                            .add_enabled(can_trig, secondary_button("Prev"))
+                            .add_enabled(can_trig, secondary_button(&format!("{} Prev", icons::SKIP_PREV)))
                             .clicked()
                         {
                             self.send(MixerCommand::PrevScene);
@@ -975,13 +976,14 @@ impl MixerApp {
             ui.spacing_mut().item_spacing.x = gap;
             let mixer_active = self.tab == PhoneTab::Mixer;
             let mixer_btn = Button::new(
-                RichText::new(format!("Mixer ({live_count})"))
+                RichText::new(format!("{} Mixer ({live_count})", icons::TUNE))
                     .size(13.0)
                     .strong()
                     .color(if mixer_active { pal().amber_dark } else { pal().text }),
             )
             .fill(if mixer_active { pal().amber } else { pal().btn_bg })
             .stroke(Stroke::new(1.0, if mixer_active { pal().amber } else { pal().line2 }))
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
             .min_size(Vec2::new(tab_w, 38.0));
             if ui.add(mixer_btn).clicked() {
                 self.tab = PhoneTab::Mixer;
@@ -989,13 +991,14 @@ impl MixerApp {
 
             let pads_active = self.tab == PhoneTab::Pads;
             let pads_btn = Button::new(
-                RichText::new(format!("Pads & Scenes ({})", self.library.len()))
+                RichText::new(format!("{} Pads ({})", icons::GRID_VIEW, self.library.len()))
                     .size(13.0)
                     .strong()
                     .color(if pads_active { pal().amber_dark } else { pal().text }),
             )
             .fill(if pads_active { pal().amber } else { pal().btn_bg })
             .stroke(Stroke::new(1.0, if pads_active { pal().amber } else { pal().line2 }))
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
             .min_size(Vec2::new(tab_w, 38.0));
             if ui.add(pads_btn).clicked() {
                 self.tab = PhoneTab::Pads;
@@ -1020,15 +1023,26 @@ impl MixerApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let m_btn = if state.master_muted {
-                            Button::new(RichText::new("UNMUTE").size(11.0).strong().color(pal().amber_dark))
-                                .fill(pal().amber)
-                                .stroke(Stroke::NONE)
+                            Button::new(
+                                RichText::new(format!("{} UNMUTE", icons::VOLUME_UP))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(pal().amber_dark),
+                            )
+                            .fill(pal().amber)
+                            .stroke(Stroke::NONE)
                         } else {
-                            Button::new(RichText::new("MUTE").size(11.0).strong().color(pal().text))
-                                .fill(pal().btn_bg)
-                                .stroke(Stroke::new(1.0, pal().line2))
+                            Button::new(
+                                RichText::new(format!("{} MUTE", icons::VOLUME_OFF))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(pal().text),
+                            )
+                            .fill(pal().btn_bg)
+                            .stroke(Stroke::new(1.0, pal().line2))
                         }
-                        .min_size(Vec2::new(70.0, 30.0));
+                        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                        .min_size(Vec2::new(76.0, 32.0));
                         if ui.add_enabled(can_mix, m_btn).clicked() {
                             let next = !state.master_muted;
                             self.send(MixerCommand::MasterMute { value: next });
@@ -1059,7 +1073,7 @@ impl MixerApp {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new("MASTER VOLUME")
+                                    RichText::new(format!("{} MASTER VOLUME", icons::VOLUME_UP))
                                         .size(11.5)
                                         .strong()
                                         .color(pal().dim),
@@ -1258,14 +1272,25 @@ impl MixerApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = btn_gap;
                     let mute_btn = if track.muted {
-                        Button::new(RichText::new("UNMUTE").size(11.0).strong().color(pal().amber_dark))
-                            .fill(pal().amber)
-                            .stroke(Stroke::NONE)
+                        Button::new(
+                            RichText::new(format!("{} UNMUTE", icons::VOLUME_UP))
+                                .size(10.5)
+                                .strong()
+                                .color(pal().amber_dark),
+                        )
+                        .fill(pal().amber)
+                        .stroke(Stroke::NONE)
                     } else {
-                        Button::new(RichText::new("MUTE").size(11.0).strong().color(pal().text))
-                            .fill(pal().btn_bg)
-                            .stroke(Stroke::new(1.0, pal().line2))
+                        Button::new(
+                            RichText::new(format!("{} MUTE", icons::VOLUME_OFF))
+                                .size(10.5)
+                                .strong()
+                                .color(pal().text),
+                        )
+                        .fill(pal().btn_bg)
+                        .stroke(Stroke::new(1.0, pal().line2))
                     }
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
                     .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, mute_btn).clicked() {
                         self.send(MixerCommand::Mute {
@@ -1280,16 +1305,21 @@ impl MixerApp {
                     }
 
                     let loop_btn = Button::new(
-                        RichText::new(if track.looping { "LOOP" } else { "1-SHOT" })
-                            .size(11.0)
-                            .strong()
-                            .color(if track.looping { pal().amber } else { pal().text }),
+                        RichText::new(if track.looping {
+                            format!("{} LOOP", icons::REPEAT)
+                        } else {
+                            "1-SHOT".to_string()
+                        })
+                        .size(10.5)
+                        .strong()
+                        .color(if track.looping { pal().amber } else { pal().text }),
                     )
                     .fill(if track.looping { pal().amber_chip_bg } else { pal().btn_bg })
                     .stroke(Stroke::new(
                         1.0,
                         if track.looping { pal().amber_chip_border } else { pal().line2 },
                     ))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
                     .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, loop_btn).clicked() {
                         let next_loop = !track.looping;
@@ -1304,10 +1334,16 @@ impl MixerApp {
                         }
                     }
 
-                    let fade_btn = Button::new(RichText::new("FADE OUT").size(10.5).strong().color(pal().amber))
-                        .fill(pal().amber_chip_bg)
-                        .stroke(Stroke::new(1.0, pal().amber_chip_border))
-                        .min_size(Vec2::new(btn_w, 40.0));
+                    let fade_btn = Button::new(
+                        RichText::new(format!("{} FADE", icons::TUNE))
+                            .size(10.5)
+                            .strong()
+                            .color(pal().amber),
+                    )
+                    .fill(pal().amber_chip_bg)
+                    .stroke(Stroke::new(1.0, pal().amber_chip_border))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+                    .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, fade_btn).clicked() {
                         self.send(MixerCommand::FadeOut {
                             iid: track.iid,
@@ -1318,10 +1354,16 @@ impl MixerApp {
                         }
                     }
 
-                    let stop = Button::new(RichText::new("STOP").size(11.0).strong().color(RED_SOFT))
-                        .fill(RED_BG_DEEP)
-                        .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
-                        .min_size(Vec2::new(btn_w, 40.0));
+                    let stop = Button::new(
+                        RichText::new(format!("{} STOP", icons::STOP))
+                            .size(10.5)
+                            .strong()
+                            .color(RED_SOFT),
+                    )
+                    .fill(RED_BG_DEEP)
+                    .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+                    .min_size(Vec2::new(btn_w, 40.0));
                     if ui.add_enabled(can_mix, stop).clicked() {
                         self.send(MixerCommand::Stop { iid: track.iid });
                         if let Some(state) = &mut self.state {
@@ -1346,11 +1388,16 @@ impl MixerApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(small_button("Refresh")).clicked() {
+                        if ui.add(small_button(&format!("{} Refresh", icons::REFRESH))).clicked() {
                             self.net.refresh_library();
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(RichText::new("SCENES").size(10.5).strong().color(pal().dim));
+                            ui.label(
+                                RichText::new(format!("{} SCENES", icons::QUEUE_MUSIC))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(pal().dim),
+                            );
                         });
                     });
                 });
@@ -1368,6 +1415,7 @@ impl MixerApp {
                             )
                             .fill(if all_active { pal().amber } else { pal().btn_bg })
                             .stroke(Stroke::new(1.0, if all_active { pal().amber } else { pal().line2 }))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
                             .min_size(Vec2::new(0.0, 34.0));
                             if ui.add_enabled(can_trig, all_btn).clicked() {
                                 self.send(MixerCommand::SelectScene { scene_id: None });
@@ -1383,6 +1431,7 @@ impl MixerApp {
                                 )
                                 .fill(if selected { pal().amber } else { pal().btn_bg })
                                 .stroke(Stroke::new(1.0, if selected { pal().amber } else { pal().line2 }))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
                                 .min_size(Vec2::new(0.0, 34.0));
                                 if ui.add_enabled(can_trig, btn).clicked() {
                                     self.send(MixerCommand::SelectScene {
@@ -1503,6 +1552,7 @@ impl MixerApp {
                             .layout(Layout::top_down(Align::LEFT)),
                     );
                     child.set_clip_rect(rect.shrink(4.0));
+                    child.style_mut().interaction.selectable_labels = false;
                     child.add(
                         Label::new(
                             RichText::new(&track.name)
@@ -1510,7 +1560,9 @@ impl MixerApp {
                                 .strong()
                                 .color(pal().text),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false)
+                        .sense(Sense::empty()),
                     );
                     let folder_text = if track.folder.is_empty() {
                         "Library"
@@ -1528,7 +1580,9 @@ impl MixerApp {
                                 .size(10.0)
                                 .color(custom_c32.unwrap_or(pal().dim2)),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false)
+                        .sense(Sense::empty()),
                     );
                     if is_playing {
                         ui.painter().with_clip_rect(rect.shrink(4.0)).text(
@@ -2186,21 +2240,24 @@ fn primary_button(text: &str) -> Button<'static> {
     )
     .fill(pal().amber)
     .stroke(Stroke::NONE)
-    .min_size(Vec2::new(0.0, 36.0))
+    .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+    .min_size(Vec2::new(0.0, 38.0))
 }
 
 fn secondary_button(text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_string()).size(12.5).color(pal().text))
         .fill(pal().btn_bg)
         .stroke(Stroke::new(1.0, pal().line2))
-        .min_size(Vec2::new(0.0, 36.0))
+        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+        .min_size(Vec2::new(0.0, 38.0))
 }
 
 fn small_button(text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_string()).size(11.0).color(pal().text))
         .fill(pal().btn_bg)
         .stroke(Stroke::new(1.0, pal().line2))
-        .min_size(Vec2::new(0.0, 28.0))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .min_size(Vec2::new(0.0, 29.0))
 }
 
 fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
@@ -2258,10 +2315,23 @@ fn apply_theme_config(ctx: &egui::Context, cfg: &ThemeConfig) {
 }
 
 fn configure_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "material_icons_round".to_owned(),
+        egui::FontData::from_static(icons::MATERIAL_ICONS_ROUND_OTF).into(),
+    );
+    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        prop.push("material_icons_round".to_owned());
+    }
+    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        mono.push("material_icons_round".to_owned());
+    }
+    ctx.set_fonts(fonts);
+
     apply_theme_config(ctx, &ThemeConfig::default());
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(12.0, 8.0);
-        style.spacing.interact_size.y = 24.0;
+        style.spacing.interact_size.y = 26.0;
     });
 }

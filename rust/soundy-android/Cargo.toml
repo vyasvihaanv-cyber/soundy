@@ -1,6 +1,6 @@
 [package]
 name = "soundy-android"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
 license = "MIT"
 description = "Native Rust Android mixer for Soundy (no WebView)"
@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 name = "soundy_android"
 
 [dependencies]
-soundy-core = { path = "../soundy-core", version = "0.7.2" }
+soundy-core = { path = "../soundy-core", version = "0.7.3" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
