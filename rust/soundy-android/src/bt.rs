@@ -1,11 +1,13 @@
 //! Pure-Rust JNI Classic Bluetooth RFCOMM/SPP client for `soundy-android`
 //! (no Java classes / no `classes.dex`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use soundy_core::bt_proto::{BtDeviceInfo, BtMessage};
 use soundy_core::MixerCommand;
 use tokio::sync::mpsc::{self, UnboundedSender};
 
-use crate::net::{ConnStatus, NetEvent};
+use crate::net::NetEvent;
 
 #[derive(Clone)]
 pub enum BtOutCmd {
@@ -16,6 +18,7 @@ pub enum BtOutCmd {
 #[derive(Clone)]
 pub struct BtSessionHandle {
     tx: UnboundedSender<BtOutCmd>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl BtSessionHandle {
@@ -35,6 +38,7 @@ impl BtSessionHandle {
     }
 
     pub fn close(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         let _ = self.tx.send(BtOutCmd::Close);
     }
 }
@@ -70,17 +74,21 @@ pub fn spawn_bt_session(
     #[cfg(target_os = "android")]
     {
         let (tx, rx) = mpsc::unbounded_channel::<BtOutCmd>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancelled.clone();
         std::thread::Builder::new()
             .name("soundy-android-bt".to_string())
             .spawn(move || {
-                android_bt::run_session(address, label, pin, rx, inner_tx);
+                android_bt::run_session(address, label, pin, rx, inner_tx, cancel_flag);
             })
             .ok();
-        BtSessionHandle { tx }
+        BtSessionHandle { tx, cancelled }
     }
     #[cfg(not(target_os = "android"))]
     {
+        use crate::net::ConnStatus;
         let (tx, mut rx) = mpsc::unbounded_channel::<BtOutCmd>();
+        let cancelled = Arc::new(AtomicBool::new(false));
         let _ = (address, label, pin);
         let _ = inner_tx.send(NetEvent::Status(ConnStatus::Error(
             "Bluetooth RFCOMM client runs on Android devices only.".into(),
@@ -92,7 +100,7 @@ pub fn spawn_bt_session(
                 }
             }
         });
-        BtSessionHandle { tx }
+        BtSessionHandle { tx, cancelled }
     }
 }
 
@@ -358,11 +366,14 @@ mod android_bt {
         pin: String,
         mut rx: UnboundedReceiver<BtOutCmd>,
         inner_tx: UnboundedSender<NetEvent>,
+        cancelled: Arc<AtomicBool>,
     ) {
         let Ok((vm, _)) = vm_and_ctx() else {
-            let _ = inner_tx.send(NetEvent::Status(ConnStatus::Error(
-                "Android Bluetooth context not ready.".into(),
-            )));
+            if !cancelled.load(Ordering::Relaxed) {
+                let _ = inner_tx.send(NetEvent::Status(ConnStatus::Error(
+                    "Android Bluetooth context not ready.".into(),
+                )));
+            }
             return;
         };
 
@@ -371,12 +382,21 @@ mod android_bt {
         {
             Ok(s) => s,
             Err(_) => {
-                let _ = inner_tx.send(NetEvent::Status(ConnStatus::Error(format!(
-                    "Could not reach \"{label}\" over Bluetooth. Make sure Soundy Desktop is open and Bluetooth is paired."
-                ))));
+                if !cancelled.load(Ordering::Relaxed) {
+                    let _ = inner_tx.send(NetEvent::Status(ConnStatus::Error(format!(
+                        "Could not reach \"{label}\" over Bluetooth. Make sure Soundy Desktop is open and Bluetooth is paired."
+                    ))));
+                }
                 return;
             }
         };
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = vm.attach_current_thread(|env| -> Result<(), JniMsg> {
+                let _ = env.call_method(sock_global.as_obj(), jni_str!("close"), jni_sig!("()V"), &[]);
+                Ok(())
+            });
+            return;
+        }
 
         let sock_shared = Arc::new(sock_global);
         let streams = vm.attach_current_thread(|env| -> Result<(Global<JObject<'static>>, Global<JObject<'static>>), JniMsg> {

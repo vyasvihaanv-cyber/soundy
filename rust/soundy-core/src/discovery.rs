@@ -215,8 +215,8 @@ pub fn address_for(remote: Ipv4Addr) -> Ipv4Addr {
     let interfaces = ipv4_interfaces();
     let mut fallback: Option<Ipv4Addr> = None;
     let want = u32::from(remote);
-    for (_name, ip, mask) in &interfaces {
-        if !is_usable(*ip) {
+    for (name, ip, mask) in &interfaces {
+        if !is_usable(*ip) || is_virtual_name(name) {
             continue;
         }
         if fallback.is_none() {

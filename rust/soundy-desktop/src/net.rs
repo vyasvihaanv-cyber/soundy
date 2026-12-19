@@ -252,6 +252,7 @@ enum WsMsg {
     Connected,
     Disconnected,
     Frame(String),
+    RefreshedTracks(Vec<Track>),
 }
 
 async fn run_net(
@@ -319,13 +320,14 @@ async fn run_net(
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         (tx, Some(rx))
     };
-    let mut ws_task = tokio::spawn(ws_loop(ws_url, state_rx_holder.take().unwrap(), ws_msg_tx.clone()));
+    let mut ws_task = Some(tokio::spawn(ws_loop(ws_url, state_rx_holder.take().unwrap(), ws_msg_tx.clone())));
     let mut state_tx = state_tx;
 
     let mut session = Session {
         client: client.clone(),
         base,
         ev: ev_tx,
+        ws_msg_tx: ws_msg_tx.clone(),
         tasks: JoinSet::new(),
         sem: Arc::new(Semaphore::new(3)),
         requested: HashMap::new(),
@@ -343,8 +345,10 @@ async fn run_net(
                             ));
                             continue;
                         }
-                        ws_task.abort();
-                        let _ = ws_task.await;
+                        if let Some(task) = ws_task.take() {
+                            task.abort();
+                            let _ = task.await;
+                        }
                         if let Some(handle) = server.take() {
                             handle.shutdown().await;
                         }
@@ -363,6 +367,15 @@ async fn run_net(
                             Ok(handle) => {
                                 session.base = format!("http://127.0.0.1:{}", handle.info().port);
                                 server = Some(handle);
+                                session.requested.clear();
+                                let (next_tx, next_rx) = mpsc::unbounded_channel::<String>();
+                                state_tx = next_tx;
+                                ws_task = Some(tokio::spawn(ws_loop(
+                                    ws_url_for(&session.base),
+                                    next_rx,
+                                    ws_msg_tx.clone(),
+                                )));
+                                let _ = session.ev.send(NetEvent::ShowSwitched(new_dir));
                             }
                             Err(err) => {
                                 let _ = session.ev.send(NetEvent::Toast(format!(
@@ -370,15 +383,6 @@ async fn run_net(
                                 )));
                             }
                         }
-                        session.requested.clear();
-                        let (next_tx, next_rx) = mpsc::unbounded_channel::<String>();
-                        state_tx = next_tx;
-                        ws_task = tokio::spawn(ws_loop(
-                            ws_url_for(&session.base),
-                            next_rx,
-                            ws_msg_tx.clone(),
-                        ));
-                        let _ = session.ev.send(NetEvent::ShowSwitched(new_dir));
                     }
                     Some(NetCommand::SetAccess { pin, permission }) => {
                         cfg.pairing_pin = pin.clone();
@@ -411,16 +415,24 @@ async fn run_net(
                         let _ = session.ev.send(NetEvent::Disconnected);
                     }
                     Some(WsMsg::Frame(text)) => session.handle_frame(&text),
+                    Some(WsMsg::RefreshedTracks(tracks)) => {
+                        session.requested.clear();
+                        session.schedule_loads(&tracks);
+                        let _ = session.ev.send(NetEvent::Tracks(tracks));
+                    }
                     None => break,
                 }
             }
+            _ = session.tasks.join_next(), if !session.tasks.is_empty() => {}
         }
     }
 
     drop(state_tx);
     drop(session);
-    ws_task.abort();
-    let _ = ws_task.await;
+    if let Some(task) = ws_task.take() {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(handle) = server {
         handle.shutdown().await;
     }
@@ -430,6 +442,7 @@ struct Session {
     client: Client,
     base: String,
     ev: Sender<NetEvent>,
+    ws_msg_tx: mpsc::UnboundedSender<WsMsg>,
     tasks: JoinSet<()>,
     sem: Arc<Semaphore>,
     requested: HashMap<String, u64>,
@@ -825,9 +838,10 @@ impl Session {
         let cfg_url = format!("{}/api/tracks/config", self.base);
         let cues_url = format!("{}/api/cues", self.base);
         let ev = self.ev.clone();
+        let msg_tx = self.ws_msg_tx.clone();
         self.tasks.spawn(async move {
             if let Ok(library) = get_json::<LibraryResponse>(&client, &url).await {
-                let _ = ev.send(NetEvent::Tracks(library.tracks));
+                let _ = msg_tx.send(WsMsg::RefreshedTracks(library.tracks));
                 let _ = ev.send(NetEvent::Scenes(library.scenes));
             }
             if let Ok(cfg) = get_json::<TrackConfig>(&client, &cfg_url).await {
@@ -986,6 +1000,14 @@ impl Session {
                 };
                 if let Ok(cues) = serde_json::from_value::<Vec<ScriptCue>>(payload.clone()) {
                     let _ = self.ev.send(NetEvent::Cues(cues));
+                }
+            }
+            "trackConfig" => {
+                let Some(payload) = message.get("payload") else {
+                    return;
+                };
+                if let Ok(cfg) = serde_json::from_value::<TrackConfig>(payload.clone()) {
+                    let _ = self.ev.send(NetEvent::TrackConfig(cfg));
                 }
             }
             "clients" => {

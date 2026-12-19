@@ -603,7 +603,10 @@ async fn api_put_track_order(
         cfg.set_order(body.order)
     };
     match saved {
-        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response(),
+        Ok(config) => {
+            state.broadcast(None, &json!({ "type": "trackConfig", "payload": config }));
+            (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response()
+        }
         Err(err) => {
             tracing::error!("could not save track order: {err}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save track order")
@@ -627,7 +630,10 @@ async fn api_put_track_settings(
         cfg.set_settings(&id, defaults)
     };
     match saved {
-        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response(),
+        Ok(config) => {
+            state.broadcast(None, &json!({ "type": "trackConfig", "payload": config }));
+            (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response()
+        }
         Err(err) => {
             tracing::error!("could not save track settings: {err}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save track settings")
@@ -659,10 +665,12 @@ async fn api_edit_track(
     };
 
     let mut active_id = existing.id.clone();
+    let mut cues_changed = false;
     if target_rel != existing.rel {
         let src_path = state.library_dir.join(existing.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let dst_path = state.library_dir.join(target_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if dst_path.exists() {
+        let case_only = existing.rel.eq_ignore_ascii_case(&target_rel);
+        if !case_only && dst_path.exists() {
             return json_error(StatusCode::CONFLICT, "Another sound already uses that name and folder");
         }
         if let Some(parent) = dst_path.parent() {
@@ -670,7 +678,16 @@ async fn api_edit_track(
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not create folder: {err}"));
             }
         }
-        if let Err(err) = std::fs::rename(&src_path, &dst_path) {
+        if case_only && dst_path.exists() {
+            let tmp_path = src_path.with_extension(format!("rename-{}", random_hex(3)));
+            if let Err(err) = std::fs::rename(&src_path, &tmp_path) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not rename sound: {err}"));
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, &dst_path) {
+                let _ = std::fs::rename(&tmp_path, &src_path);
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not rename sound: {err}"));
+            }
+        } else if let Err(err) = std::fs::rename(&src_path, &dst_path) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not rename sound: {err}"));
         }
         active_id = track_id(&target_rel);
@@ -684,6 +701,13 @@ async fn api_edit_track(
             let mut cfg = state.track_config.lock().unwrap();
             if let Err(err) = cfg.rename_track_id(&existing.id, &active_id) {
                 tracing::error!("updating track config after rename: {err}");
+            }
+        }
+        {
+            let mut cues = state.cues.lock().unwrap();
+            match cues.rename_track_id(&existing.id, &active_id) {
+                Ok(changed) => cues_changed = changed,
+                Err(err) => tracing::error!("updating cues after rename: {err}"),
             }
         }
     }
@@ -785,9 +809,14 @@ async fn api_edit_track(
         });
     let scene_list = state.scenes.lock().unwrap().list().to_vec();
     let config = state.track_config.lock().unwrap().config();
+    if cues_changed {
+        let cue_list = state.cues.lock().unwrap().list().to_vec();
+        state.broadcast(None, &json!({ "type": "cues", "payload": cue_list }));
+    }
 
     state.broadcast(None, &json!({ "type": "library", "payload": tracks }));
     state.broadcast(None, &json!({ "type": "scenes", "payload": scene_list }));
+    state.broadcast(None, &json!({ "type": "trackConfig", "payload": &config }));
 
     (
         StatusCode::OK,
@@ -828,6 +857,16 @@ async fn api_delete_track(State(state): State<Arc<AppState>>, AxPath(id): AxPath
             tracing::error!("removing deleted track from config: {err}");
         }
     }
+    let cues_changed = {
+        let mut cues = state.cues.lock().unwrap();
+        match cues.remove_track_id(&existing.id) {
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::error!("removing deleted track from cues: {err}");
+                false
+            }
+        }
+    };
     let scan_state = state.clone();
     let tracks = match tokio::task::spawn_blocking(move || {
         let mut library = scan_state.library.write().unwrap();
@@ -840,8 +879,13 @@ async fn api_delete_track(State(state): State<Arc<AppState>>, AxPath(id): AxPath
     };
     let scene_list = state.scenes.lock().unwrap().list().to_vec();
     let config = state.track_config.lock().unwrap().config();
+    if cues_changed {
+        let cue_list = state.cues.lock().unwrap().list().to_vec();
+        state.broadcast(None, &json!({ "type": "cues", "payload": cue_list }));
+    }
     state.broadcast(None, &json!({ "type": "library", "payload": tracks }));
     state.broadcast(None, &json!({ "type": "scenes", "payload": scene_list }));
+    state.broadcast(None, &json!({ "type": "trackConfig", "payload": &config }));
 
     (StatusCode::OK, Json(json!({ "ok": true, "config": config }))).into_response()
 }
@@ -1175,9 +1219,17 @@ async fn api_import(
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Zip is larger than the 1 GB limit");
     }
 
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let upload_path = state
         .import_tmp
         .join(format!("soundy-import-{}-{}.zip", now_ms(), random_hex(4)));
+    let _upload_guard = TempFileGuard(upload_path.clone());
     let mut file = match tokio::fs::File::create(&upload_path).await {
         Ok(file) => file,
         Err(err) => {
@@ -1294,23 +1346,46 @@ async fn api_import(
                         let _ = cfg.set_settings(&tid, defaults);
                     }
                 }
+                if cfg.config().order.is_empty() && !parsed_cfg.order.is_empty() {
+                    let order: Vec<String> = parsed_cfg
+                        .order
+                        .into_iter()
+                        .filter(|id| valid_ids.contains(id.as_str()))
+                        .collect();
+                    if !order.is_empty() {
+                        let _ = cfg.set_order(order);
+                    }
+                }
             }
         }
         if let Some(scenes_json) = &meta.scenes_json {
-            if let Ok(parsed_scenes) = serde_json::from_str::<Vec<Scene>>(scenes_json) {
+            let parsed_scenes = serde_json::from_str::<serde_json::Value>(scenes_json)
+                .ok()
+                .and_then(|val| {
+                    if val.is_array() {
+                        serde_json::from_value::<Vec<Scene>>(val).ok()
+                    } else {
+                        val.get("scenes")
+                            .cloned()
+                            .and_then(|s| serde_json::from_value::<Vec<Scene>>(s).ok())
+                    }
+                });
+            if let Some(parsed_scenes) = parsed_scenes {
                 let mut scenes = state.scenes.lock().unwrap();
                 let mut next = scenes.list().to_vec();
                 let mut changed = false;
                 for imported_scene in parsed_scenes {
-                    if let Some(hotkey) = imported_scene.hotkey {
-                        if let Some(existing) = next
-                            .iter_mut()
-                            .find(|s| s.name.eq_ignore_ascii_case(&imported_scene.name))
-                        {
-                            if existing.hotkey.is_none() {
-                                existing.hotkey = Some(hotkey);
-                                changed = true;
-                            }
+                    if let Some(existing) = next
+                        .iter_mut()
+                        .find(|s| s.name.eq_ignore_ascii_case(&imported_scene.name))
+                    {
+                        if existing.hotkey.is_none() && imported_scene.hotkey.is_some() {
+                            existing.hotkey = imported_scene.hotkey;
+                            changed = true;
+                        }
+                        if existing.note.trim().is_empty() && !imported_scene.note.trim().is_empty() {
+                            existing.note = imported_scene.note;
+                            changed = true;
                         }
                     }
                 }

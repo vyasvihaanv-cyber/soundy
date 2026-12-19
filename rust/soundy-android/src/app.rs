@@ -41,7 +41,6 @@ struct UiPalette {
     amber: Color32,
     amber_hover: Color32,
     amber_dark: Color32,
-    amber_sub: Color32,
     amber_chip_bg: Color32,
     amber_chip_border: Color32,
     amber_playing_bg: Color32,
@@ -68,7 +67,6 @@ impl UiPalette {
         amber: c32(theme::AMBER),
         amber_hover: c32(theme::AMBER_HOVER),
         amber_dark: c32(theme::AMBER_DARK),
-        amber_sub: c32(theme::AMBER_SUB),
         amber_chip_bg: c32(theme::AMBER_CHIP_BG),
         amber_chip_border: c32(theme::AMBER_CHIP_BORDER),
         amber_playing_bg: c32(theme::AMBER_PLAYING_BG),
@@ -95,7 +93,6 @@ impl UiPalette {
             amber: c32(p.accent),
             amber_hover: c32(p.accent_hover),
             amber_dark: c32(p.accent_dark),
-            amber_sub: c32(p.accent_sub),
             amber_chip_bg: c32(p.accent_chip_bg),
             amber_chip_border: c32(p.accent_chip_border),
             amber_playing_bg: c32(p.accent_playing_bg),
@@ -173,10 +170,15 @@ pub struct MixerApp {
     bt_scanning: bool,
     bt_devices: Vec<BtDeviceInfo>,
     bt_error: Option<String>,
+    // Note: DEFAULT and from_theme no longer need amber_sub
     theme_sync_laptop: bool,
     local_theme: ThemeConfig,
     applied_theme: Option<ThemeConfig>,
     theme_open: bool,
+    active_drag_master: Option<Instant>,
+    active_drag_gain: HashMap<u64, (f32, Instant)>,
+    active_seek_iid: Option<(u64, f32)>,
+    lib_refresh_at: Option<Instant>,
 }
 
 impl MixerApp {
@@ -226,6 +228,10 @@ impl MixerApp {
             local_theme: ThemeConfig::default(),
             applied_theme: None,
             theme_open: false,
+            active_drag_master: None,
+            active_drag_gain: HashMap::new(),
+            active_seek_iid: None,
+            lib_refresh_at: None,
         }
     }
 
@@ -239,7 +245,7 @@ impl MixerApp {
                         self.conn_expanded = false;
                         self.pin_required = false;
                         crate::device::set_keep_awake(self.keep_awake);
-                    } else if matches!(status, ConnStatus::Disconnected) {
+                    } else {
                         crate::device::set_keep_awake(false);
                     }
                     self.status = status;
@@ -260,6 +266,7 @@ impl MixerApp {
                         idx.insert(t.id.clone(), t.clone());
                     }
                     self.last_synced_lib_count = lib.tracks.len();
+                    self.lib_refresh_at = None;
                     self.library = lib.tracks;
                     self.track_index = idx;
                     self.scenes = lib.scenes;
@@ -267,13 +274,33 @@ impl MixerApp {
                 NetEvent::TrackConfig(cfg) => {
                     self.track_config = cfg;
                 }
-                NetEvent::State(state) => {
-                    if let Some(st) = &state {
-                        if st.library_count != self.last_synced_lib_count
-                            || st.scene.total != self.scenes.len()
+                NetEvent::State(mut state) => {
+                    if let Some(st) = &mut state {
+                        if (st.library_count != self.last_synced_lib_count
+                            || st.scene.total != self.scenes.len())
+                            && self
+                                .lib_refresh_at
+                                .map(|at| at.elapsed() > Duration::from_millis(1500))
+                                .unwrap_or(true)
                         {
-                            self.last_synced_lib_count = st.library_count;
+                            self.lib_refresh_at = Some(Instant::now());
                             self.net.refresh_library();
+                        }
+                        if self
+                            .active_drag_master
+                            .map(|at| at.elapsed() < Duration::from_millis(260))
+                            .unwrap_or(false)
+                        {
+                            if let Some(prev) = &self.state {
+                                st.master = prev.master;
+                            }
+                        }
+                        self.active_drag_gain
+                            .retain(|_, (_, at)| at.elapsed() < Duration::from_millis(260));
+                        for t in &mut st.tracks {
+                            if let Some((held_gain, _)) = self.active_drag_gain.get(&t.iid) {
+                                t.gain = *held_gain;
+                            }
                         }
                     }
                     self.state = state;
@@ -345,7 +372,7 @@ impl MixerApp {
                         Ok(InstallOutcome::PromptLaunched) => {
                             self.update_error = None;
                             self.toast = Some((
-                                "Installer opened â€” confirm Update on your phone.".into(),
+                                "Installer opened - confirm Update on your phone.".into(),
                                 Instant::now(),
                             ));
                         }
@@ -950,9 +977,15 @@ impl MixerApp {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.add(Label::new(
-                                    RichText::new("ACTIVE SCENE").size(9.5).strong().color(pal().dim2),
-                                ));
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("ACTIVE SCENE")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(pal().dim2),
+                                    )
+                                    .truncate(),
+                                );
                                 ui.add(
                                     Label::new(
                                         RichText::new(&state.scene.label)
@@ -1091,7 +1124,11 @@ impl MixerApp {
                 };
                 ui.add_enabled_ui(can_mix, |ui| {
                     let resp = big_fader(ui, &mut master, 0.0..=1.0, None, accent, 54.0);
+                    if resp.dragged() {
+                        self.active_drag_master = Some(Instant::now());
+                    }
                     if resp.changed() {
+                        self.active_drag_master = Some(Instant::now());
                         self.send(MixerCommand::Master { value: master });
                         if let Some(s) = &mut self.state {
                             s.master = master;
@@ -1101,6 +1138,7 @@ impl MixerApp {
                 ui.add_space(4.0);
                 vu_meter_bar(
                     ui,
+                    "master_vu",
                     ui.available_width(),
                     6.0,
                     state.master_peak,
@@ -1151,11 +1189,6 @@ impl MixerApp {
                             .color(pal().amber),
                     );
                 } else {
-                    let ratio = if track.duration > 0.0 {
-                        (pos / track.duration).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
                     let sense = if can_mix && track.duration > 0.0 {
                         Sense::click_and_drag()
                     } else {
@@ -1163,27 +1196,51 @@ impl MixerApp {
                     };
                     let (bar_hit, bar_resp) =
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), sense);
-                    if can_mix
-                        && track.duration > 0.0
-                        && (bar_resp.clicked() || bar_resp.dragged())
-                    {
-                        if let Some(p) = bar_resp.interact_pointer_pos() {
-                            let norm = ((p.x - bar_hit.left()) / bar_hit.width().max(1.0))
-                                .clamp(0.0, 1.0);
-                            let target_pos = norm * track.duration;
-                            self.send(MixerCommand::Seek {
-                                iid: track.iid,
-                                pos: target_pos,
-                            });
-                            if let Some(state) = &mut self.state {
-                                if let Some(t) =
-                                    state.tracks.iter_mut().find(|t| t.iid == track.iid)
-                                {
-                                    t.pos = target_pos;
+                    let mut display_pos = pos;
+                    if can_mix && track.duration > 0.0 {
+                        if let Some((sid, target)) = self.active_seek_iid {
+                            if sid == track.iid {
+                                display_pos = target;
+                            }
+                        }
+                        if bar_resp.dragged() || bar_resp.clicked() {
+                            if let Some(p) = bar_resp.interact_pointer_pos() {
+                                let norm = ((p.x - bar_hit.left()) / bar_hit.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let target_pos = norm * track.duration;
+                                display_pos = target_pos;
+                                self.active_seek_iid = Some((track.iid, target_pos));
+                                if bar_resp.clicked() {
+                                    self.send(MixerCommand::Seek {
+                                        iid: track.iid,
+                                        pos: target_pos,
+                                    });
+                                    self.active_seek_iid = None;
+                                }
+                            }
+                        } else if bar_resp.drag_stopped() {
+                            if let Some((sid, target_pos)) = self.active_seek_iid.take() {
+                                if sid == track.iid {
+                                    self.send(MixerCommand::Seek {
+                                        iid: track.iid,
+                                        pos: target_pos,
+                                    });
+                                    if let Some(state) = &mut self.state {
+                                        if let Some(t) =
+                                            state.tracks.iter_mut().find(|t| t.iid == track.iid)
+                                        {
+                                            t.pos = target_pos;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    let ratio = if track.duration > 0.0 {
+                        (display_pos / track.duration).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     let bar = egui::Rect::from_center_size(
                         bar_hit.center(),
                         Vec2::new(bar_hit.width(), 8.0),
@@ -1204,7 +1261,7 @@ impl MixerApp {
                         );
                     }
                     ui.add_space(3.0);
-                    vu_meter_bar(ui, ui.available_width(), 5.0, track.peak, track.peak >= 0.99);
+                    vu_meter_bar(ui, ("track_vu", track.iid), ui.available_width(), 5.0, track.peak, track.peak >= 0.99);
                 }
 
                 ui.add_space(4.0);
@@ -1253,7 +1310,13 @@ impl MixerApp {
                         slider_fill,
                         52.0,
                     );
+                    if slider.dragged() {
+                        self.active_drag_gain
+                            .insert(track.iid, (gain, Instant::now()));
+                    }
                     if slider.changed() {
+                        self.active_drag_gain
+                            .insert(track.iid, (gain, Instant::now()));
                         self.send(MixerCommand::Gain {
                             iid: track.iid,
                             value: gain,
@@ -1267,10 +1330,17 @@ impl MixerApp {
                 });
 
                 ui.add_space(8.0);
+                let avail_w = ui.available_width();
+                let compact_2x2 = avail_w < 360.0;
                 let btn_gap = 6.0;
-                let btn_w = ((ui.available_width() - btn_gap * 3.0) / 4.0).max(52.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = btn_gap;
+                let btn_w = if compact_2x2 {
+                    ((avail_w - btn_gap) * 0.5).max(60.0)
+                } else {
+                    ((avail_w - btn_gap * 3.0) / 4.0).max(52.0)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(btn_gap, btn_gap);
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 6.0);
                     let mute_btn = if track.muted {
                         Button::new(
                             RichText::new(format!("{} UNMUTE", icons::VOLUME_UP))
@@ -1758,7 +1828,7 @@ impl MixerApp {
             return;
         }
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("android_midi_guide")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("android_midi_guide")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 36.0).clamp(240.0, 440.0));
             ui.label(
                 RichText::new("PHONE USB MIDI GUIDE")
@@ -1782,7 +1852,7 @@ impl MixerApp {
                 close = true;
             }
         });
-        if close {
+        if close || modal.should_close() {
             self.midi_guide_open = false;
         }
     }
@@ -2023,13 +2093,20 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-fn vu_meter_bar(ui: &mut egui::Ui, width: f32, height: f32, peak: f32, clipping: bool) {
+fn vu_meter_bar(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    height: f32,
+    peak: f32,
+    clipping: bool,
+) {
     let w = width.max(40.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius::same(3), pal().input_bg);
     let raw_norm = (peak / 1.1).clamp(0.0, 1.0);
-    let meter_id = ui.scope_id().with(("mob_vu", (rect.min.x.round() as i32), (rect.min.y.round() as i32)));
+    let meter_id = ui.scope_id().with(("mob_vu", id_salt));
     let norm = ui.ctx().animate_value_with_time(meter_id, raw_norm, 0.08).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(3.0);

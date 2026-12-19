@@ -148,6 +148,7 @@ async fn run(
     let mut ws_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut bt_session: Option<BtSessionHandle> = None;
     let mut install_in_flight = false;
+    let discover_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (inner_tx, mut inner_rx) = unbounded_channel::<NetEvent>();
 
     loop {
@@ -156,6 +157,7 @@ async fn run(
                 let Some(cmd) = cmd else { break; };
                 match cmd {
                     NetCommand::Connect(url) => {
+                        discover_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let (base, extracted_pin) = extract_base_and_pin(&url);
                         if let Some(pin) = extracted_pin {
                             current_pin = pin;
@@ -185,23 +187,30 @@ async fn run(
                         }
                     }
                     NetCommand::Discover => {
+                        let gen_snapshot = discover_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let gen_ref = discover_gen.clone();
                         emit(&ev, &ctx, NetEvent::Status(ConnStatus::Looking));
                         let inner = inner_tx.clone();
                         tokio::task::spawn_blocking(move || {
                             let _ = inner.send(NetEvent::MidiStatus(crate::midi::probe_midi_status()));
                             match discover_once(Duration::from_millis(1800)) {
                                 Some(url) => {
-                                    let _ = inner.send(NetEvent::Discovered(url));
+                                    if gen_ref.load(std::sync::atomic::Ordering::Relaxed) == gen_snapshot {
+                                        let _ = inner.send(NetEvent::Discovered(url));
+                                    }
                                 }
                                 None => {
-                                    let _ = inner.send(NetEvent::Status(ConnStatus::Error(
-                                        "No Soundy server found on Wi-Fi or USB. Enable USB Tethering or tap USB, or enter the laptop address.".into(),
-                                    )));
+                                    if gen_ref.load(std::sync::atomic::Ordering::Relaxed) == gen_snapshot {
+                                        let _ = inner.send(NetEvent::Status(ConnStatus::Error(
+                                            "No Soundy server found on Wi-Fi or USB. Enable USB Tethering or tap USB, or enter the laptop address.".into(),
+                                        )));
+                                    }
                                 }
                             }
                         });
                     }
                     NetCommand::Disconnect => {
+                        discover_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         current_base = None;
                         cmd_tx = None;
                         if let Some(task) = ws_task.take() {
@@ -236,6 +245,7 @@ async fn run(
                         });
                     }
                     NetCommand::ConnectBluetooth { address, name } => {
+                        discover_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         current_base = None;
                         cmd_tx = None;
                         if let Some(task) = ws_task.take() {
@@ -441,7 +451,7 @@ async fn ws_loop(
                     tokio::select! {
                         msg = cmd_rx.recv() => {
                             let Some(cmd) = msg else { return; };
-                            let payload = serde_json::to_value(&cmd).unwrap_or_else(|_| json!({"action":"master","value":1.0}));
+                            let Ok(payload) = serde_json::to_value(&cmd) else { continue; };
                             let text = json!({"type":"command","payload":payload}).to_string();
                             if sink.send(Message::Text(text.into())).await.is_err() { break; }
                         }
@@ -515,6 +525,12 @@ pub fn parse_frame(text: &str) -> Option<NetEvent> {
             let mixers = value.get("mixers").and_then(Value::as_u64).unwrap_or(0) as usize;
             let desktops = value.get("desktops").and_then(Value::as_u64).unwrap_or(0) as usize;
             Some(NetEvent::Clients { mixers, desktops })
+        }
+        "trackConfig" => {
+            let payload = value.get("payload").cloned().unwrap_or(Value::Null);
+            serde_json::from_value::<TrackConfig>(payload)
+                .ok()
+                .map(NetEvent::TrackConfig)
         }
         _ => None,
     }
@@ -684,14 +700,51 @@ pub fn server_base_from_mixer_url(url: &str) -> String {
     trimmed.strip_suffix("/mixer").unwrap_or(trimmed).to_string()
 }
 
+fn percent_encode_param(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_param(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 pub fn extract_base_and_pin(input: &str) -> (String, Option<String>) {
     let raw = input.trim();
     if let Some((before_q, query)) = raw.split_once('?') {
         let mut pin = None;
         for part in query.split('&') {
             if let Some(val) = part.strip_prefix("pin=") {
-                if !val.trim().is_empty() {
-                    pin = Some(val.trim().to_string());
+                let decoded = percent_decode_param(val.trim());
+                if !decoded.trim().is_empty() {
+                    pin = Some(decoded.trim().to_string());
                 }
             }
         }
@@ -707,8 +760,10 @@ pub fn normalize_base(input: &str) -> String {
     }
     let had_scheme = s.contains("://");
     if !had_scheme {
-        if !s.contains(':') && !s.contains('/') {
-            s = format!("http://{s}:4400");
+        let authority = s.split('/').next().unwrap_or("");
+        let rest = &s[authority.len()..];
+        if !authority.contains(':') && !authority.is_empty() {
+            s = format!("http://{authority}:4400{rest}");
         } else {
             s = format!("http://{s}");
         }
@@ -723,6 +778,7 @@ pub fn normalize_base(input: &str) -> String {
     s
 }
 
+#[cfg(test)]
 pub fn ws_url_for(base: &str) -> String {
     ws_url_for_pin(base, "")
 }
@@ -740,7 +796,7 @@ pub fn ws_url_for_pin(base: &str, pin: &str) -> String {
     if clean.is_empty() {
         format!("{ws}/ws?role=mixer")
     } else {
-        format!("{ws}/ws?role=mixer&pin={clean}")
+        format!("{ws}/ws?role=mixer&pin={}", percent_encode_param(clean))
     }
 }
 

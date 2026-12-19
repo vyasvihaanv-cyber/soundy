@@ -424,7 +424,7 @@ mod win_bt {
                         let lib_or_cfg_changed = snap
                             .as_ref()
                             .map(|prev| {
-                                prev.library.tracks.len() != next.library.tracks.len()
+                                prev.library.tracks != next.library.tracks
                                     || prev.library.scenes != next.library.scenes
                                     || prev.track_config != next.track_config
                                     || prev.info.permission != next.info.permission

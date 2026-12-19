@@ -232,6 +232,7 @@ fn import_inner(
     }
 
     let mut audio: Vec<AudioEntry> = Vec::new();
+    let mut has_soundy_meta = false;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
         let raw_name = entry.name().to_string();
@@ -241,6 +242,9 @@ fn import_inner(
         // Inspect the raw path before sanitising so macOS junk and hidden
         // entries are skipped wherever they sit inside the archive.
         let Some(raw) = raw_segments(&raw_name) else { continue };
+        if raw.first().map(|s| s == ".soundy").unwrap_or(false) {
+            has_soundy_meta = true;
+        }
         if raw.iter().any(|segment| segment == "__MACOSX" || segment.starts_with('.')) {
             continue;
         }
@@ -256,7 +260,7 @@ fn import_inner(
     }
 
     let segments_only: Vec<Vec<String>> = audio.iter().map(|a| a.segments.clone()).collect();
-    let can_strip = strip_wrapper(&segments_only, fallback_scene);
+    let can_strip = !has_soundy_meta && strip_wrapper(&segments_only, fallback_scene);
 
     let mut scene_names: HashMap<String, String> = HashMap::new();
     let mut planned: Vec<(usize, String, Vec<String>)> = Vec::new();
@@ -288,11 +292,19 @@ fn import_inner(
         imported: usize,
         files: Vec<String>,
     }
+    const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let mut summaries: Vec<Summary> = Vec::new();
     let mut summary_index: HashMap<String, usize> = HashMap::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut remaining_budget = MAX_EXTRACTED_BYTES;
     let mut imported = 0usize;
 
     for (index, scene, rest) in planned {
+        let rel_key = format!("{scene}/{}", rest.join("/")).to_ascii_lowercase();
+        if !seen_targets.insert(rel_key) {
+            skipped += 1;
+            continue;
+        }
         let mut out_path = temp_dir.join(&scene);
         for segment in &rest {
             out_path.push(segment);
@@ -301,22 +313,34 @@ fn import_inner(
             skipped += 1;
             continue;
         }
-        let write_result = (|| -> io::Result<()> {
+        let write_result = (|| -> io::Result<u64> {
+            use std::io::Read;
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut entry = archive
+            let entry = archive
                 .by_index(index)
                 .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+            let mut bounded = entry.take(remaining_budget.saturating_add(1));
             let mut out = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out)?;
-            Ok(())
+            let copied = io::copy(&mut bounded, &mut out)?;
+            if copied > remaining_budget {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Archive exceeds maximum uncompressed size",
+                ));
+            }
+            Ok(copied)
         })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&out_path);
-            skipped += 1;
-            continue;
-        }
+        let copied = match write_result {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = fs::remove_file(&out_path);
+                skipped += 1;
+                continue;
+            }
+        };
+        remaining_budget = remaining_budget.saturating_sub(copied);
         imported += 1;
         let summary_pos = match summary_index.get(&scene) {
             Some(pos) => *pos,

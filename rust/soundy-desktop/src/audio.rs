@@ -127,8 +127,13 @@ where
     }
     let (peaks, max_peak, peak_dbfs, rms_dbfs) =
         compute_waveform_peaks(&samples, channels.get() as usize, 96);
-    let frames = samples.len() as f32 / channels.get() as f32;
-    let duration = duration_hint.unwrap_or(frames / sample_rate.get() as f32);
+    let frames = samples.len() as f32 / channels.get().max(1) as f32;
+    let exact_secs = frames / sample_rate.get().max(1) as f32;
+    let duration = if exact_secs.is_finite() && exact_secs > 0.0 {
+        exact_secs
+    } else {
+        duration_hint.unwrap_or(0.0)
+    };
     let buffer = SamplesBuffer::new(channels, sample_rate, samples);
     Ok(Decoded {
         buffer,
@@ -171,7 +176,7 @@ pub struct AudioTelemetry {
     pub dying_voices: usize,
 }
 
-fn open_sink_named(preferred: Option<&str>) -> Option<(MixerDeviceSink, u32, u16)> {
+fn open_sink_named(preferred: Option<&str>, allow_fallback: bool) -> Option<(MixerDeviceSink, u32, u16)> {
     if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(devices) = cpal::default_host().output_devices() {
             for dev in devices {
@@ -191,6 +196,11 @@ fn open_sink_named(preferred: Option<&str>) -> Option<(MixerDeviceSink, u32, u16
                 }
             }
         }
+        if !allow_fallback {
+            return None;
+        }
+    } else if !allow_fallback {
+        return None;
     }
     let default_dev = cpal::default_host().default_output_device();
     let cfg = default_dev.and_then(|d| d.default_output_config().ok());
@@ -394,12 +404,17 @@ impl ThreeBandBank {
         {
             return;
         }
+        let was_flat = self.last.is_flat();
         self.last = next;
         if next.is_flat() {
             self.low = BiquadCoeffs::IDENTITY;
             self.mid = BiquadCoeffs::IDENTITY;
             self.high = BiquadCoeffs::IDENTITY;
+            self.states = [[BiquadState::default(); 3]; MAX_DSP_CHANNELS];
         } else {
+            if was_flat {
+                self.states = [[BiquadState::default(); 3]; MAX_DSP_CHANNELS];
+            }
             self.low = BiquadCoeffs::low_shelf(sr, 120.0, next.low_db);
             self.mid = BiquadCoeffs::peaking(sr, 1000.0, 0.9, next.mid_db);
             self.high = BiquadCoeffs::high_shelf(sr, 6500.0, next.high_db);
@@ -621,7 +636,8 @@ impl<S: Source> Iterator for MeteredSource<S> {
         let mut s = self.inner.next()?;
         s *= self.norm_gain;
         let ch = self.ch_idx;
-        self.ch_idx = (ch + 1) % self.channels;
+        let next_ch = (ch + 1) % self.channels;
+        self.ch_idx = next_ch;
         s = self.track_bank.process(ch, s);
         s = self.master_bank.process(ch, s);
         if self.limiter_enabled {
@@ -631,10 +647,12 @@ impl<S: Source> Iterator for MeteredSource<S> {
         if abs > self.local_peak {
             self.local_peak = abs;
         }
-        self.sample_counter = self.sample_counter.wrapping_add(1);
-        if self.sample_counter & 127 == 0 {
-            self.sync_params();
-            self.flush_peak();
+        if next_ch == 0 {
+            self.sample_counter = self.sample_counter.wrapping_add(1);
+            if self.sample_counter & 127 == 0 {
+                self.sync_params();
+                self.flush_peak();
+            }
         }
         Some(s)
     }
@@ -763,7 +781,7 @@ impl SoundEngine {
         main_device: Option<String>,
         cue_device: Option<String>,
     ) -> Self {
-        let opened_main = open_sink_named(main_device.as_deref());
+        let opened_main = open_sink_named(main_device.as_deref(), true);
         let (sink, main_sample_rate, main_channels) = match opened_main {
             Some((s, sr, ch)) => (Some(s), sr, ch),
             None => (None, 0, 0),
@@ -775,7 +793,7 @@ impl SoundEngine {
         let opened_cue = cue_device
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .and_then(|name| open_sink_named(Some(name)));
+            .and_then(|name| open_sink_named(Some(name), false));
         let (cue_sink, cue_sample_rate, cue_channels) = match opened_cue {
             Some((s, sr, ch)) => (Some(s), sr, ch),
             None => (None, 0, 0),
@@ -826,8 +844,9 @@ impl SoundEngine {
         self.main_device = main_device.filter(|s| !s.trim().is_empty());
         self.cue_device = cue_device.filter(|s| !s.trim().is_empty());
         let _ = self.stop_all(0.05);
+        self.dying.clear();
         self.stop_all_cues();
-        let (sink, main_sr, main_ch) = match open_sink_named(self.main_device.as_deref()) {
+        let (sink, main_sr, main_ch) = match open_sink_named(self.main_device.as_deref(), true) {
             Some((s, sr, ch)) => (Some(s), sr, ch),
             None => (None, 0, 0),
         };
@@ -836,7 +855,7 @@ impl SoundEngine {
         let (cue_sink, cue_sr, cue_ch) = match self
             .cue_device
             .as_deref()
-            .and_then(|name| open_sink_named(Some(name)))
+            .and_then(|name| open_sink_named(Some(name), false))
         {
             Some((s, sr, ch)) => (Some(s), sr, ch),
             None => (None, 0, 0),
@@ -860,7 +879,7 @@ impl SoundEngine {
             };
             let player = Player::connect_new(sink.mixer());
             player.append(chime.buffer);
-            player.set_volume(if self.master_muted { 0.0 } else { self.master.max(0.25) });
+            player.set_volume(if self.master_muted { 0.0 } else { self.master });
             self.cues.push(CueVoice { player });
             true
         }

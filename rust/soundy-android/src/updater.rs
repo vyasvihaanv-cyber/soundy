@@ -209,40 +209,54 @@ mod android_jni {
                 return Err(JniMsg(format!("GitHub returned HTTP {code}")));
             }
 
-            let stream = env
-                .call_method(
-                    &conn,
-                    jni_str!("getInputStream"),
-                    jni_sig!("()Ljava/io/InputStream;"),
-                    &[],
-                )?
-                .l()?;
+            let stream = match env.call_method(
+                &conn,
+                jni_str!("getInputStream"),
+                jni_sig!("()Ljava/io/InputStream;"),
+                &[],
+            ) {
+                Ok(v) => match v.l() {
+                    Ok(obj) => obj,
+                    Err(err) => {
+                        let _ = env.call_method(&conn, jni_str!("disconnect"), jni_sig!("()V"), &[]);
+                        return Err(err.into());
+                    }
+                },
+                Err(err) => {
+                    let _ = env.call_method(&conn, jni_str!("disconnect"), jni_sig!("()V"), &[]);
+                    return Err(err.into());
+                }
+            };
 
-            let mut bytes = Vec::with_capacity(16 * 1024);
-            let jarr = env.new_byte_array(4096)?;
-            let mut buf = [0i8; 4096];
-            loop {
-                let read = env
-                    .call_method(
-                        &stream,
-                        jni_str!("read"),
-                        jni_sig!("([B)I"),
-                        &[JValue::Object(&jarr)],
-                    )?
-                    .i()?;
-                if read <= 0 {
-                    break;
+            let read_res = (|| -> Result<Vec<u8>, JniMsg> {
+                let mut bytes = Vec::with_capacity(16 * 1024);
+                let jarr = env.new_byte_array(4096)?;
+                let mut buf = [0i8; 4096];
+                loop {
+                    let read = env
+                        .call_method(
+                            &stream,
+                            jni_str!("read"),
+                            jni_sig!("([B)I"),
+                            &[JValue::Object(&jarr)],
+                        )?
+                        .i()?;
+                    if read <= 0 {
+                        break;
+                    }
+                    let count = read as usize;
+                    jarr.get_region(env, 0, &mut buf[..count])?;
+                    bytes.extend(buf[..count].iter().map(|b| *b as u8));
+                    if bytes.len() > 2 * 1024 * 1024 {
+                        break;
+                    }
                 }
-                let count = read as usize;
-                jarr.get_region(env, 0, &mut buf[..count])?;
-                bytes.extend(buf[..count].iter().map(|b| *b as u8));
-                if bytes.len() > 2 * 1024 * 1024 {
-                    break;
-                }
-            }
+                Ok(bytes)
+            })();
 
             let _ = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
             let _ = env.call_method(&conn, jni_str!("disconnect"), jni_sig!("()V"), &[]);
+            let bytes = read_res?;
 
             String::from_utf8(bytes)
                 .map_err(|_| JniMsg("Invalid UTF-8 in GitHub release response".to_string()))
@@ -483,87 +497,89 @@ mod android_jni {
                         return Err(JniMsg("Download disappeared.".to_string()));
                     }
 
-                    let has_row = env
-                        .call_method(&cursor, jni_str!("moveToFirst"), jni_sig!("()Z"), &[])?
-                        .z()?;
-                    if !has_row {
-                        let _ = env.call_method(&cursor, jni_str!("close"), jni_sig!("()V"), &[]);
-                        return Err(JniMsg("Download was cancelled.".to_string()));
-                    }
+                    let poll_res = (|| -> Result<(PollState, u64, u64), JniMsg> {
+                        let has_row = env
+                            .call_method(&cursor, jni_str!("moveToFirst"), jni_sig!("()Z"), &[])?
+                            .z()?;
+                        if !has_row {
+                            return Err(JniMsg("Download was cancelled.".to_string()));
+                        }
 
-                    let status_col_name = env.new_string("status")?;
-                    let status_col = env
-                        .call_method(
-                            &cursor,
-                            jni_str!("getColumnIndex"),
-                            jni_sig!("(Ljava/lang/String;)I"),
-                            &[JValue::Object(&status_col_name)],
-                        )?
-                        .i()?;
-                    let done_col_name = env.new_string("bytes_so_far")?;
-                    let done_col = env
-                        .call_method(
-                            &cursor,
-                            jni_str!("getColumnIndex"),
-                            jni_sig!("(Ljava/lang/String;)I"),
-                            &[JValue::Object(&done_col_name)],
-                        )?
-                        .i()?;
-                    let total_col_name = env.new_string("total_size")?;
-                    let total_col = env
-                        .call_method(
-                            &cursor,
-                            jni_str!("getColumnIndex"),
-                            jni_sig!("(Ljava/lang/String;)I"),
-                            &[JValue::Object(&total_col_name)],
-                        )?
-                        .i()?;
-                    let reason_col_name = env.new_string("reason")?;
-                    let reason_col = env
-                        .call_method(
-                            &cursor,
-                            jni_str!("getColumnIndex"),
-                            jni_sig!("(Ljava/lang/String;)I"),
-                            &[JValue::Object(&reason_col_name)],
-                        )?
-                        .i()?;
+                        let status_col_name = env.new_string("status")?;
+                        let status_col = env
+                            .call_method(
+                                &cursor,
+                                jni_str!("getColumnIndex"),
+                                jni_sig!("(Ljava/lang/String;)I"),
+                                &[JValue::Object(&status_col_name)],
+                            )?
+                            .i()?;
+                        let done_col_name = env.new_string("bytes_so_far")?;
+                        let done_col = env
+                            .call_method(
+                                &cursor,
+                                jni_str!("getColumnIndex"),
+                                jni_sig!("(Ljava/lang/String;)I"),
+                                &[JValue::Object(&done_col_name)],
+                            )?
+                            .i()?;
+                        let total_col_name = env.new_string("total_size")?;
+                        let total_col = env
+                            .call_method(
+                                &cursor,
+                                jni_str!("getColumnIndex"),
+                                jni_sig!("(Ljava/lang/String;)I"),
+                                &[JValue::Object(&total_col_name)],
+                            )?
+                            .i()?;
+                        let reason_col_name = env.new_string("reason")?;
+                        let reason_col = env
+                            .call_method(
+                                &cursor,
+                                jni_str!("getColumnIndex"),
+                                jni_sig!("(Ljava/lang/String;)I"),
+                                &[JValue::Object(&reason_col_name)],
+                            )?
+                            .i()?;
 
-                    let status = if status_col >= 0 {
-                        env.call_method(&cursor, jni_str!("getInt"), jni_sig!("(I)I"), &[JValue::Int(status_col)])?
-                            .i()?
-                    } else {
-                        0
-                    };
-                    let done = if done_col >= 0 {
-                        env.call_method(&cursor, jni_str!("getLong"), jni_sig!("(I)J"), &[JValue::Int(done_col)])?
-                            .j()?
-                            .max(0) as u64
-                    } else {
-                        0
-                    };
-                    let total = if total_col >= 0 {
-                        env.call_method(&cursor, jni_str!("getLong"), jni_sig!("(I)J"), &[JValue::Int(total_col)])?
-                            .j()?
-                            .max(0) as u64
-                    } else {
-                        0
-                    };
-                    let reason = if reason_col >= 0 {
-                        env.call_method(&cursor, jni_str!("getInt"), jni_sig!("(I)I"), &[JValue::Int(reason_col)])?
-                            .i()?
-                    } else {
-                        0
-                    };
+                        let status = if status_col >= 0 {
+                            env.call_method(&cursor, jni_str!("getInt"), jni_sig!("(I)I"), &[JValue::Int(status_col)])?
+                                .i()?
+                        } else {
+                            0
+                        };
+                        let done = if done_col >= 0 {
+                            env.call_method(&cursor, jni_str!("getLong"), jni_sig!("(I)J"), &[JValue::Int(done_col)])?
+                                .j()?
+                                .max(0) as u64
+                        } else {
+                            0
+                        };
+                        let total = if total_col >= 0 {
+                            env.call_method(&cursor, jni_str!("getLong"), jni_sig!("(I)J"), &[JValue::Int(total_col)])?
+                                .j()?
+                                .max(0) as u64
+                        } else {
+                            0
+                        };
+                        let reason = if reason_col >= 0 {
+                            env.call_method(&cursor, jni_str!("getInt"), jni_sig!("(I)I"), &[JValue::Int(reason_col)])?
+                                .i()?
+                        } else {
+                            0
+                        };
+
+                        // DownloadManager constants: STATUS_SUCCESSFUL = 8, STATUS_FAILED = 16
+                        let poll = match status {
+                            8 => PollState::Success,
+                            16 => PollState::Failed(reason),
+                            _ => PollState::Running,
+                        };
+                        Ok((poll, done, total))
+                    })();
 
                     let _ = env.call_method(&cursor, jni_str!("close"), jni_sig!("()V"), &[]);
-
-                    // DownloadManager constants: STATUS_SUCCESSFUL = 8, STATUS_FAILED = 16
-                    let poll = match status {
-                        8 => PollState::Success,
-                        16 => PollState::Failed(reason),
-                        _ => PollState::Running,
-                    };
-                    Ok((poll, done, total))
+                    poll_res
                 })
                 .map_err(|e| e.0)?;
 

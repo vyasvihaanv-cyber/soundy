@@ -98,9 +98,49 @@ impl CueStore {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(&cleaned)?;
-        fs::write(&self.file, json)?;
+        let tmp = self.file.with_extension("json.tmp");
+        fs::write(&tmp, &json)?;
+        if let Err(_err) = fs::rename(&tmp, &self.file) {
+            // Windows rename can fail if destination exists; fall back safely after removing dst.
+            let _ = fs::remove_file(&self.file);
+            if let Err(err) = fs::rename(&tmp, &self.file) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
         self.cues = cleaned.clone();
         Ok(cleaned)
+    }
+
+    pub fn rename_track_id(&mut self, old_id: &str, new_id: &str) -> Result<bool> {
+        if old_id == new_id {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for cue in &mut self.cues {
+            if cue.track_id.as_deref() == Some(old_id) {
+                cue.track_id = Some(new_id.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.replace(self.cues.clone())?;
+        }
+        Ok(changed)
+    }
+
+    pub fn remove_track_id(&mut self, track_id: &str) -> Result<bool> {
+        let mut changed = false;
+        for cue in &mut self.cues {
+            if cue.track_id.as_deref() == Some(track_id) {
+                cue.track_id = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.replace(self.cues.clone())?;
+        }
+        Ok(changed)
     }
 }
 

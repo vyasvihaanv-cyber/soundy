@@ -59,19 +59,21 @@ fn run_adb(adb: &Path, args: &[&str], timeout: Duration) -> Result<String, Strin
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stdout_pipe {
             let _ = r.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stderr_pipe {
             let _ = r.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -94,8 +96,9 @@ fn run_adb(adb: &Path, args: &[&str], timeout: Duration) -> Result<String, Strin
         }
     };
 
-    let stdout_bytes = out_reader.join().unwrap_or_default();
-    let stderr_bytes = err_reader.join().unwrap_or_default();
+    // Bounded wait so background adb daemons holding inherited pipes cannot hang the UI.
+    let stdout_bytes = out_rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(Duration::from_millis(120)).unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     if status.success() {
@@ -203,6 +206,9 @@ pub fn find_apk() -> Option<PathBuf> {
         candidates.push(cwd.join("release").join("soundy-mixer.apk"));
         candidates.push(cwd.join("..").join("release").join("soundy-mixer.apk"));
     }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("Soundy").join("soundy-mixer.apk"));
+    }
     candidates.into_iter().find(|path| path.is_file())
 }
 
@@ -237,8 +243,8 @@ pub fn has_reverse_port(raw: &str, port: u16) -> bool {
     let needle_4400 = "tcp:4400";
     let needle_port = format!("tcp:{port}");
     raw.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.contains(needle_4400) || trimmed.contains(&needle_port)
+        line.split_whitespace()
+            .any(|tok| tok == needle_4400 || tok == needle_port)
     })
 }
 

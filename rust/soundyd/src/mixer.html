@@ -90,6 +90,7 @@
     /* ---- Top bar ---- */
     .topbar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
@@ -227,6 +228,10 @@
       min-width: 0;
     }
     .btn-cue-nav {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
       min-height: 38px;
       padding: 6px 12px;
       font-size: 12px;
@@ -669,6 +674,10 @@
     }
     .search-input:focus { border-color: var(--amber); }
     .btn-refresh {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
       min-height: 38px;
       padding: 7px 11px;
       font-size: 12px;
@@ -732,7 +741,7 @@
     .pad-card:active { transform: scale(.985); }
     .pad-card.playing {
       border-color: var(--amber);
-      background: #1d1914;
+      background: var(--amber-chip-bg);
     }
     .pad-card.readonly { cursor: not-allowed; opacity: .75; }
     .pad-top {
@@ -749,6 +758,7 @@
       color: var(--text);
       overflow: hidden;
       text-overflow: ellipsis;
+      overflow-wrap: anywhere;
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;
@@ -1115,6 +1125,7 @@
 
       let ws = null;
       let retry = 0;
+      let reconnectTimer = 0;
       let state = null;
       let wakeLock = null;
       let activeTab = 'mixer';
@@ -1347,6 +1358,7 @@
         };
         seekWrap.addEventListener('pointerup', finishSeek);
         seekWrap.addEventListener('pointercancel', finishSeek);
+        seekWrap.addEventListener('lostpointercapture', finishSeek);
 
         const fader = createFader({
           min: 0,
@@ -1354,6 +1366,7 @@
           unity: 1.0,
           value: clamp(track.gain ?? 1.0, 0, MAX_GAIN),
           onInput: (val) => {
+            card.lastInputGain = val;
             updatePct(card, val);
             card.pendingGain = val;
             if (!card.gainRaf) {
@@ -1457,7 +1470,7 @@
           }
         }
         const rest = libraryTracks.filter((t) => !seen.has(t.id));
-        rest.sort((a, b) => a.name.localeCompare(b.name));
+        rest.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
         return out.concat(rest);
       }
 
@@ -1636,8 +1649,8 @@
         const panel = Array.isArray(cfg.customPanel) ? cfg.customPanel : def.panel;
         const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
         const hex = (c) => '#' + c.map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')).join('');
-        const luma = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-        const isLight = luma(bg) > 140;
+        const luma = (c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        const isLight = luma(panel) > 135;
         const root = document.documentElement.style;
         root.setProperty('--bg', hex(bg));
         root.setProperty('--topbar', hex(mix(bg, panel, 0.45)));
@@ -1755,14 +1768,19 @@
           const gain = clamp(t.gain ?? 1.0, 0, MAX_GAIN);
           if (!card.fader.dragging) {
             card.fader.set(gain, false);
+            card.lastInputGain = gain;
             updatePct(card, gain);
           } else {
-            updatePct(card, card.pendingGain ?? gain);
+            updatePct(card, card.pendingGain ?? card.lastInputGain ?? gain);
           }
         }
 
         for (const [iid, card] of cards) {
           if (!seen.has(iid)) {
+            if (card.gainRaf) {
+              cancelAnimationFrame(card.gainRaf);
+              card.gainRaf = 0;
+            }
             card.el.remove();
             cards.delete(iid);
           }
@@ -1798,7 +1816,32 @@
         }
       }, 100);
 
+      async function syncInfo() {
+        try {
+          const r = await fetch('/api/info');
+          if (!r.ok) return;
+          const res = await r.json();
+          if (res) {
+            info = res;
+            if (res.apk && res.apk.url) {
+              $('apkLink').href = res.apk.url;
+              $('apkLink').hidden = false;
+            }
+            applyPermissionUi();
+          }
+        } catch {}
+      }
+
       function connect() {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = 0;
+        }
+        if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+          const stale = ws;
+          ws = null;
+          try { stale.close(); } catch {}
+        }
         if (info.pinRequired && !storedPin) {
           pinBlocked = true;
           $('pinPanel').hidden = false;
@@ -1813,11 +1856,12 @@
         try {
           sock = new WebSocket(`${proto}://${location.host}/ws?role=mixer${pinParam}`);
         } catch {
-          setTimeout(connect, 1500);
+          reconnectTimer = setTimeout(connect, 1500);
           return;
         }
         ws = sock;
         sock.onopen = () => {
+          if (ws !== sock) return;
           retry = 0;
           pinBlocked = false;
           $('pinPanel').hidden = true;
@@ -1825,6 +1869,9 @@
           setStatus(state ? 'live' : 'wait', state ? 'LIVE' : 'WAITING');
           paintEmpty();
           requestWakeLock();
+          syncInfo().then(() => {
+            if (ws === sock) renderPads();
+          });
           refreshLibrary();
         };
         sock.onclose = (ev) => {
@@ -1842,19 +1889,27 @@
           renderState(null);
           setStatus('err', 'RETRYING');
           paintEmpty();
-          setTimeout(connect, Math.min(4000, 700 + retry++ * 600));
+          if (ev && (ev.code === 4000 || ev.code === 4002)) {
+            syncInfo();
+          }
+          reconnectTimer = setTimeout(connect, Math.min(4000, 700 + retry++ * 600));
         };
         sock.onerror = () => sock.close();
         sock.onmessage = (ev) => {
+          if (ws !== sock) return;
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === 'state') renderState(msg.payload);
             else if (msg.type === 'library' && Array.isArray(msg.payload)) {
               libraryTracks = msg.payload;
               $('tabLibBadge').textContent = String(libraryTracks.length);
+              refreshLibrary();
               if (activeTab === 'pads') renderPads();
             } else if (msg.type === 'scenes' && Array.isArray(msg.payload)) {
               scenes = msg.payload;
+              if (activeTab === 'pads') renderPads();
+            } else if (msg.type === 'trackConfig' && msg.payload) {
+              trackConfig = msg.payload;
               if (activeTab === 'pads') renderPads();
             }
           } catch {}
@@ -1870,19 +1925,7 @@
         } catch {}
       }
 
-      fetch('/api/info')
-        .then((r) => r.ok ? r.json() : null)
-        .then((res) => {
-          if (res) {
-            info = res;
-            if (res.apk && res.apk.url) {
-              $('apkLink').href = res.apk.url;
-              $('apkLink').hidden = false;
-            }
-            applyPermissionUi();
-          }
-        })
-        .catch(() => {})
+      syncInfo()
         .finally(() => {
           refreshLibrary();
           connect();

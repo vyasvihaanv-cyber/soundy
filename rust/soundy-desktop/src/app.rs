@@ -561,6 +561,9 @@ pub struct SoundyApp {
     sound_check_entries: Vec<SoundCheckEntry>,
     sound_check_new_item: String,
     quick_eq_iid: Option<u64>,
+    quick_eq_dirty: Option<(String, EqSettings, Instant)>,
+    pending_restore_voices: Vec<SavedVoice>,
+    shortcut_escape_consumed: bool,
     hovered_pad_id: Option<String>,
     frame_hovered_pad: Option<String>,
     scene_swipe_pull: f32,
@@ -698,6 +701,9 @@ impl SoundyApp {
             sound_check_entries: Vec::new(),
             sound_check_new_item: String::new(),
             quick_eq_iid: None,
+            quick_eq_dirty: None,
+            pending_restore_voices: Vec::new(),
+            shortcut_escape_consumed: false,
             hovered_pad_id: None,
             frame_hovered_pad: None,
             scene_swipe_pull: 0.0,
@@ -804,6 +810,16 @@ impl SoundyApp {
                                 },
                             );
                         }
+                        let mut cues_changed = false;
+                        for cue in &mut self.cues {
+                            if cue.track_id.as_deref() == Some(old_id.as_str()) {
+                                cue.track_id = Some(new_track.id.clone());
+                                cues_changed = true;
+                            }
+                        }
+                        if cues_changed {
+                            self.net.put_cues(self.cues.clone());
+                        }
                         self.engine
                             .rename_track(&old_id, &new_track.id, &new_track.name);
                     } else {
@@ -812,8 +828,13 @@ impl SoundyApp {
                     }
                     self.track_config = resp.config;
                     self.set_scenes(resp.scenes);
-                    if let Some((pending_id, target_scenes)) = self.pending_track_scenes.take() {
-                        if pending_id == old_id {
+                    if self
+                        .pending_track_scenes
+                        .as_ref()
+                        .map(|(pid, _)| pid == &old_id)
+                        .unwrap_or(false)
+                    {
+                        if let Some((_, target_scenes)) = self.pending_track_scenes.take() {
                             self.apply_track_scene_membership(&new_track.id, &target_scenes);
                         }
                     }
@@ -829,6 +850,12 @@ impl SoundyApp {
                 Ok(track_id) => {
                     self.engine.stop_track(&track_id, Some(0.05));
                     self.decoded.remove(&track_id);
+                    self.double_tap_armed.remove(&track_id);
+                    for cue in &mut self.cues {
+                        if cue.track_id.as_deref() == Some(track_id.as_str()) {
+                            cue.track_id = None;
+                        }
+                    }
                     self.net.refresh_library();
                     self.show_toast("Sound deleted", false);
                 }
@@ -1454,7 +1481,16 @@ impl SoundyApp {
         self.push_log(format!("Crossfaded scene ({fade:.1}s)"));
     }
 
+    fn track_is_ready(&self, track_id: &str) -> bool {
+        self.track_index.contains_key(track_id)
+            && matches!(self.decoded.get(track_id), Some(DecodedSlot::Ready { .. }))
+    }
+
     fn crossfade_to_track(&mut self, track_id: &str, force_loop: Option<bool>, fade: f32) {
+        if !self.track_is_ready(track_id) {
+            self.play_track_with_overrides(track_id, force_loop, Some(fade));
+            return;
+        }
         let fade = fade.clamp(0.1, 10.0);
         self.engine.stop_all(fade);
         self.play_track_with_overrides(track_id, force_loop, Some(fade));
@@ -1462,6 +1498,10 @@ impl SoundyApp {
     }
 
     fn cut_to_track(&mut self, track_id: &str) {
+        if !self.track_is_ready(track_id) {
+            self.play_track_with_overrides(track_id, None, Some(0.01));
+            return;
+        }
         self.engine.stop_all(0.02);
         self.play_track_with_overrides(track_id, None, Some(0.01));
         self.push_log(format!("Cut into track {track_id}"));
@@ -1888,26 +1928,33 @@ impl SoundyApp {
             let Some(scene) = next_scenes.iter_mut().find(|s| s.id == active.id) else {
                 return;
             };
-            let Some(idx) = scene.tracks.iter().position(|id| id == track_id) else {
+            let mut visible: Vec<String> = scene
+                .tracks
+                .iter()
+                .filter(|id| self.track_index.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            let Some(idx) = visible.iter().position(|id| id == track_id) else {
                 return;
             };
             match extreme {
                 Some(true) => {
-                    let id = scene.tracks.remove(idx);
-                    scene.tracks.insert(0, id);
+                    let id = visible.remove(idx);
+                    visible.insert(0, id);
                 }
                 Some(false) => {
-                    let id = scene.tracks.remove(idx);
-                    scene.tracks.push(id);
+                    let id = visible.remove(idx);
+                    visible.push(id);
                 }
                 None => {
                     let target = idx as i32 + delta;
-                    if target < 0 || target as usize >= scene.tracks.len() {
+                    if target < 0 || target as usize >= visible.len() {
                         return;
                     }
-                    scene.tracks.swap(idx, target as usize);
+                    visible.swap(idx, target as usize);
                 }
             }
+            scene.tracks = visible;
             self.save_scenes(next_scenes, None);
         } else {
             let mut order: Vec<String> = self
@@ -2442,7 +2489,7 @@ impl SoundyApp {
 
     fn deny_if_locked(&mut self) -> bool {
         if self.prefs.live_lock {
-            self.show_toast("Live Lock is active â€” unlock before editing", true);
+            self.show_toast("Live Lock is active - unlock before editing", true);
             true
         } else {
             false
@@ -2455,7 +2502,14 @@ impl SoundyApp {
         };
         if cue.crossfade {
             let fade = self.prefs.crossfade_secs;
-            self.engine.stop_all(fade);
+            let track_ok = cue
+                .track_id
+                .as_deref()
+                .map(|tid| self.track_is_ready(tid))
+                .unwrap_or(true);
+            if track_ok {
+                self.engine.stop_all(fade);
+            }
             if let Some(sid) = cue.scene_id.clone() {
                 self.select_scene(Some(sid));
             }
@@ -2749,7 +2803,10 @@ impl SoundyApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if self.any_modal_open() || ctx.memory(|memory| memory.focused().is_some()) {
+        if self.any_modal_open()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|memory| memory.focused().is_some())
+        {
             return;
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Comma)) {
@@ -2947,8 +3004,8 @@ impl SoundyApp {
             if (delta.x < 0.0 && self.prefs.gestures.swipe_left != GestureAction::None)
                 || (delta.x > 0.0 && self.prefs.gestures.swipe_right != GestureAction::None)
             {
-                if (delta.x < 0.0 && self.horiz_swipe_pull < 0.0)
-                    || (delta.x > 0.0 && self.horiz_swipe_pull > 0.0)
+                if (delta.x < 0.0 && self.horiz_swipe_pull > 0.0)
+                    || (delta.x > 0.0 && self.horiz_swipe_pull < 0.0)
                 {
                     self.horiz_swipe_pull = 0.0;
                 }
@@ -2973,7 +3030,29 @@ impl SoundyApp {
             }
         }
 
-        if !self.prefs.scroll_scene_swipe || self.scenes.is_empty() {
+        let over_down_act = if self.prefs.scroll_swipe_invert {
+            self.prefs.gestures.overscroll_up
+        } else {
+            self.prefs.gestures.overscroll_down
+        };
+        let over_up_act = if self.prefs.scroll_swipe_invert {
+            self.prefs.gestures.overscroll_down
+        } else {
+            self.prefs.gestures.overscroll_up
+        };
+        let can_down = over_down_act != GestureAction::None
+            && (!self.scenes.is_empty()
+                || !matches!(
+                    over_down_act,
+                    GestureAction::NextScene | GestureAction::PrevScene | GestureAction::CrossfadeNext
+                ));
+        let can_up = over_up_act != GestureAction::None
+            && (!self.scenes.is_empty()
+                || !matches!(
+                    over_up_act,
+                    GestureAction::NextScene | GestureAction::PrevScene | GestureAction::CrossfadeNext
+                ));
+        if !self.prefs.scroll_scene_swipe || (!can_down && !can_up) {
             self.scene_swipe_pull = 0.0;
             return;
         }
@@ -2981,13 +3060,13 @@ impl SoundyApp {
         let delta_y = delta.y;
         if delta_y.abs() > 0.25 {
             // In egui smooth_scroll_delta.y < 0 means scrolling down; > 0 means scrolling up.
-            if delta_y < 0.0 && self.scroll_zone_at_bottom {
+            if delta_y < 0.0 && self.scroll_zone_at_bottom && can_down {
                 if self.scene_swipe_pull < 0.0 {
                     self.scene_swipe_pull = 0.0;
                 }
                 self.scene_swipe_pull += -delta_y;
                 self.scene_swipe_last_scroll = Some(Instant::now());
-            } else if delta_y > 0.0 && self.scroll_zone_at_top {
+            } else if delta_y > 0.0 && self.scroll_zone_at_top && can_up {
                 if self.scene_swipe_pull > 0.0 {
                     self.scene_swipe_pull = 0.0;
                 }
@@ -3093,21 +3172,27 @@ impl SoundyApp {
                 }
             } else {
                 let pulling_down = self.scene_swipe_pull >= 0.0;
-                let go_next = if self.prefs.scroll_swipe_invert {
-                    !pulling_down
+                let act = if pulling_down {
+                    if self.prefs.scroll_swipe_invert {
+                        self.prefs.gestures.overscroll_up
+                    } else {
+                        self.prefs.gestures.overscroll_down
+                    }
+                } else if self.prefs.scroll_swipe_invert {
+                    self.prefs.gestures.overscroll_down
                 } else {
-                    pulling_down
+                    self.prefs.gestures.overscroll_up
                 };
-                let (label, available) = if go_next {
-                    match self.next_scene_target() {
+                let (label, available) = match act {
+                    GestureAction::NextScene => match self.next_scene_target() {
                         Some(idx) => (format!("Next: {}", self.scenes[idx].name), true),
                         None => ("End of scenes".to_string(), false),
-                    }
-                } else {
-                    match self.previous_scene_target() {
+                    },
+                    GestureAction::PrevScene => match self.previous_scene_target() {
                         Some(idx) => (format!("Prev: {}", self.scenes[idx].name), true),
                         None => ("First scene".to_string(), false),
-                    }
+                    },
+                    other => (other.label().to_string(), other != GestureAction::None),
                 };
                 EdgeSwipeMem {
                     horiz: false,
@@ -3797,7 +3882,8 @@ impl SoundyApp {
                 1.0,
                 if self.detached_pads_open { pal().amber_chip_border } else { pal().line2 },
             ))
-            .min_size(Vec2::new(0.0, 26.0));
+            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+            .min_size(Vec2::new(0.0, 27.0));
             if ui
                 .add(detach_btn)
                 .on_hover_text("Pop out the Sound Library / Pads grid into a second window")
@@ -3816,7 +3902,8 @@ impl SoundyApp {
                     )
                     .fill(GREEN_BG)
                     .stroke(Stroke::new(1.0, GREEN_BORDER))
-                    .min_size(Vec2::new(0.0, 26.0));
+                    .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                    .min_size(Vec2::new(0.0, 27.0));
                     if ui.add(upd_btn).clicked() {
                         self.update_open = true;
                     }
@@ -3825,13 +3912,14 @@ impl SoundyApp {
 
             if active_playing > 0 {
                 let stop_btn = Button::new(
-                    RichText::new(format!("Stop all ({active_playing})"))
+                    RichText::new(format!("{} Stop all ({active_playing})", icons::STOP))
                         .size(11.0)
                         .color(RED_SOFT),
                 )
                 .fill(RED_BG_DEEP)
                 .stroke(Stroke::new(1.0, RED_BORDER_STRONG))
-                .min_size(Vec2::new(0.0, 26.0));
+                .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                .min_size(Vec2::new(0.0, 27.0));
                 if ui.add(stop_btn).clicked() {
                     self.stop_all_sounds();
                 }
@@ -3880,7 +3968,6 @@ impl SoundyApp {
             .map(|at| (at.elapsed().as_secs_f32() / 0.50).clamp(0.0, 1.0));
 
         ui.horizontal_wrapped(|ui| {
-            ui.set_row_height(48.0);
             brand_logo(ui);
             ui.vertical(|ui| {
                 ui.add_space(4.0);
@@ -3998,7 +4085,7 @@ impl SoundyApp {
                 if studio_fader(ui, &mut master, 0.0..=1.0, None, accent, fader_w, 22.0).changed() {
                     self.set_master(master);
                 }
-                vu_meter_bar(ui, fader_w, 5.0, self.engine.master_peak, self.engine.master_clipping);
+                vu_meter_bar(ui, "master_vu", fader_w, 5.0, self.engine.master_peak, self.engine.master_clipping);
             });
             ui.add(Label::new(
                 RichText::new(if self.engine.master_muted {
@@ -4679,15 +4766,17 @@ impl SoundyApp {
                                 }
                                 _ => (PadStatus::Loading, 0.0),
                             };
+                            let is_playing = live_ids.contains(&track.id);
                             PadView {
                                 track: track.clone(),
                                 status,
-                                playing: live_ids.contains(&track.id),
-                                armed_stop: self
-                                    .double_tap_armed
-                                    .get(&track.id)
-                                    .map(|at| at.elapsed() <= Duration::from_secs(2))
-                                    .unwrap_or(false),
+                                playing: is_playing,
+                                armed_stop: is_playing
+                                    && self
+                                        .double_tap_armed
+                                        .get(&track.id)
+                                        .map(|at| at.elapsed() <= Duration::from_secs(2))
+                                        .unwrap_or(false),
                                 duration,
                                 defaults: self
                                     .track_config
@@ -5331,7 +5420,7 @@ impl SoundyApp {
                                                 );
                                             }
                                             ui.add_space(2.0);
-                                            vu_meter_bar(ui, ui.available_width(), 4.0, row.peak, row.peak >= 0.99);
+                                            vu_meter_bar(ui, ("live_vu", row.iid), ui.available_width(), 4.0, row.peak, row.peak >= 0.99);
                                         }
                                         ui.add_space(3.0);
                                         ui.horizontal(|ui| {
@@ -5481,13 +5570,7 @@ impl SoundyApp {
                                                 self.engine.set_track_dsp(&row.track_id, eq, prev_norm);
                                                 let entry = self.track_config.settings.entry(row.track_id.clone()).or_default();
                                                 entry.eq = eq;
-                                                self.net.edit_track(
-                                                    row.track_id.clone(),
-                                                    TrackEditRequest {
-                                                        eq: Some(eq),
-                                                        ..Default::default()
-                                                    },
-                                                );
+                                                self.quick_eq_dirty = Some((row.track_id.clone(), eq, Instant::now()));
                                             }
                                         }
                                         ui.add_space(5.0);
@@ -6036,6 +6119,10 @@ impl SoundyApp {
             return;
         }
         if closed || modal.should_close() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.shortcut_escape_consumed {
+                self.editor = Some(editor);
+                return;
+            }
             return;
         }
         self.editor = Some(editor);
@@ -6603,6 +6690,10 @@ impl SoundyApp {
             return;
         }
         if cancel || modal.should_close() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.shortcut_escape_consumed {
+                self.edit_sound = Some(state);
+                return;
+            }
             return;
         }
         self.edit_sound = Some(state);
@@ -6979,25 +7070,29 @@ impl SoundyApp {
                                 .as_deref()
                                 .unwrap_or("No USB MIDI port active");
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(format!(
-                                            "USB MIDI Bridge: {}  (Rx {}, Tx {})",
-                                            midi_title, midi_summary.rx_count, midi_summary.tx_count
-                                        ))
-                                        .size(11.0)
-                                        .strong()
-                                        .color(midi_col),
-                                    )
-                                    .wrap(),
-                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.add(small_button("Phone MIDI Guide")).clicked() {
-                                        self.midi_guide_open = true;
-                                    }
                                     if ui.add(small_button("MIDI Learn...")).clicked() {
+                                        self.usb_open = false;
                                         self.midi_modal_open = true;
                                     }
+                                    if ui.add(small_button("Phone MIDI Guide")).clicked() {
+                                        self.usb_open = false;
+                                        self.midi_guide_open = true;
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!(
+                                                    "USB MIDI Bridge: {}  (Rx {}, Tx {})",
+                                                    midi_title, midi_summary.rx_count, midi_summary.tx_count
+                                                ))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(midi_col),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
                                 });
                             });
                             ui.add(
@@ -7393,7 +7488,9 @@ impl SoundyApp {
             return;
         }
         if open_access_clicked {
+            self.pair_open = false;
             self.open_access_modal();
+            return;
         }
         if close || modal.should_close() {
             self.pair_open = false;
@@ -7845,14 +7942,9 @@ impl SoundyApp {
             self.show_toast("Headphone cue stopped", false);
         }
         if test_main || test_cue {
-            let devices_changed = state.main_device != self.prefs.main_device
-                || state.cue_device != self.prefs.cue_device;
+            let devices_changed = state.main_device != self.engine.main_device().map(str::to_string)
+                || state.cue_device != self.engine.cue_device().map(str::to_string);
             if devices_changed {
-                self.prefs.main_device = state.main_device.clone();
-                self.prefs.cue_device = state.cue_device.clone();
-                if self.persist_prefs {
-                    self.prefs.save();
-                }
                 self.engine
                     .set_output_devices(state.main_device.clone(), state.cue_device.clone());
             }
@@ -7869,8 +7961,8 @@ impl SoundyApp {
             }
         }
         if apply {
-            let devices_changed = state.main_device != self.prefs.main_device
-                || state.cue_device != self.prefs.cue_device;
+            let devices_changed = state.main_device != self.engine.main_device().map(str::to_string)
+                || state.cue_device != self.engine.cue_device().map(str::to_string);
             self.prefs.main_device = state.main_device.clone();
             self.prefs.cue_device = state.cue_device.clone();
             self.prefs.stop_all_fade = state.stop_all_fade.clamp(0.0, 10.0);
@@ -7888,6 +7980,12 @@ impl SoundyApp {
             return;
         }
         if cancel || modal.should_close() {
+            let restore_needed = self.prefs.main_device != self.engine.main_device().map(str::to_string)
+                || self.prefs.cue_device != self.engine.cue_device().map(str::to_string);
+            if restore_needed {
+                self.engine
+                    .set_output_devices(self.prefs.main_device.clone(), self.prefs.cue_device.clone());
+            }
             return;
         }
         self.audio_settings = Some(state);
@@ -8279,6 +8377,15 @@ impl SoundyApp {
                     if let Some(idx) = del_idx {
                         if !self.deny_if_locked() && idx < self.cues.len() {
                             self.cues.remove(idx);
+                            if let Some(ci) = self.cue_index {
+                                if self.cues.is_empty() {
+                                    self.cue_index = None;
+                                } else if idx < ci {
+                                    self.cue_index = Some(ci - 1);
+                                } else if ci >= self.cues.len() {
+                                    self.cue_index = Some(self.cues.len() - 1);
+                                }
+                            }
                             let next = self.cues.clone();
                             self.net.put_cues(next);
                         }
@@ -8286,7 +8393,15 @@ impl SoundyApp {
                     if let Some((idx, delta)) = move_cue {
                         let target = idx as i32 + delta;
                         if !self.deny_if_locked() && target >= 0 && (target as usize) < self.cues.len() {
-                            self.cues.swap(idx, target as usize);
+                            let target_u = target as usize;
+                            self.cues.swap(idx, target_u);
+                            if let Some(ci) = self.cue_index {
+                                if ci == idx {
+                                    self.cue_index = Some(target_u);
+                                } else if ci == target_u {
+                                    self.cue_index = Some(idx);
+                                }
+                            }
                             let next = self.cues.clone();
                             self.net.put_cues(next);
                         }
@@ -8506,6 +8621,9 @@ impl SoundyApp {
     fn render_shortcuts_controls(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         if let Some(slot_idx) = self.shortcut_listening {
             let captured = ctx.input(|input| {
+                if input.key_pressed(egui::Key::Escape) {
+                    return Some(None);
+                }
                 for ev in &input.events {
                     if let egui::Event::Key {
                         key,
@@ -8516,32 +8634,39 @@ impl SoundyApp {
                     } = ev
                     {
                         if let Some(combo) = format_key_combo(*key, *modifiers) {
-                            return Some(combo);
+                            return Some(Some(combo));
                         }
                     }
                 }
                 None
             });
-            if let Some(combo) = captured {
-                match slot_idx {
-                    0 => self.prefs.shortcuts.next_scene = combo,
-                    1 => self.prefs.shortcuts.prev_scene = combo,
-                    2 => self.prefs.shortcuts.crossfade_next = combo,
-                    3 => self.prefs.shortcuts.panic = combo,
-                    4 => self.prefs.shortcuts.cue_go = combo,
-                    5 => self.prefs.shortcuts.toggle_live_lock = combo,
-                    6 => self.prefs.shortcuts.new_scene = combo,
-                    7 => self.prefs.shortcuts.import_zip = combo,
-                    8 => self.prefs.shortcuts.refresh_library = combo,
-                    9 => self.prefs.shortcuts.hover_fade = combo,
-                    10 => self.prefs.shortcuts.hover_crossfade = combo,
-                    11 => self.prefs.shortcuts.hover_cut = combo,
-                    12 => self.prefs.shortcuts.hover_stop_loop = combo,
-                    _ => {}
-                }
+            if let Some(res) = captured {
                 self.shortcut_listening = None;
-                if self.persist_prefs {
-                    self.prefs.save();
+                match res {
+                    None => {
+                        self.shortcut_escape_consumed = true;
+                    }
+                    Some(combo) => {
+                        match slot_idx {
+                            0 => self.prefs.shortcuts.next_scene = combo,
+                            1 => self.prefs.shortcuts.prev_scene = combo,
+                            2 => self.prefs.shortcuts.crossfade_next = combo,
+                            3 => self.prefs.shortcuts.panic = combo,
+                            4 => self.prefs.shortcuts.cue_go = combo,
+                            5 => self.prefs.shortcuts.toggle_live_lock = combo,
+                            6 => self.prefs.shortcuts.new_scene = combo,
+                            7 => self.prefs.shortcuts.import_zip = combo,
+                            8 => self.prefs.shortcuts.refresh_library = combo,
+                            9 => self.prefs.shortcuts.hover_fade = combo,
+                            10 => self.prefs.shortcuts.hover_crossfade = combo,
+                            11 => self.prefs.shortcuts.hover_cut = combo,
+                            12 => self.prefs.shortcuts.hover_stop_loop = combo,
+                            _ => {}
+                        }
+                        if self.persist_prefs {
+                            self.prefs.save();
+                        }
+                    }
                 }
             }
         }
@@ -8669,7 +8794,7 @@ impl SoundyApp {
                 self.prefs.save();
             }
         }
-        if close || modal.should_close() {
+        if close || (modal.should_close() && !self.shortcut_escape_consumed) {
             self.shortcuts_open = false;
             self.shortcut_listening = None;
         }
@@ -8861,6 +8986,7 @@ impl SoundyApp {
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(small_button("Phone MIDI Guide")).clicked() {
+                        self.midi_modal_open = false;
                         self.midi_guide_open = true;
                     }
                     if ui.add(small_button("Scan Ports")).clicked() {
@@ -9557,7 +9683,7 @@ impl SoundyApp {
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("2. Automated Loudness Scan (-16 dBFS / -1 dBFS Peak Target)").size(12.0).strong().color(pal().text));
+                        ui.label(RichText::new("2. Automated Loudness Scan (-14 dBFS / -1 dBFS Peak Target)").size(12.0).strong().color(pal().text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(small_button("Clear All Normalize")).clicked() {
                                 for entry in &self.sound_check_entries {
@@ -9596,11 +9722,6 @@ impl SoundyApp {
                                             "OK" => GREEN,
                                             _ => pal().dim2,
                                         };
-                                        ui.label(RichText::new(format!("[{}]", entry.status)).size(10.0).strong().color(badge_col));
-                                        ui.add(
-                                            Label::new(RichText::new(&entry.name).size(11.5).color(pal().text))
-                                                .truncate(),
-                                        );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if ui.add(small_button("Edit")).clicked() {
                                                 open_edit_id = Some(entry.track_id.clone());
@@ -9614,7 +9735,7 @@ impl SoundyApp {
                                                         .size(10.5)
                                                         .color(pal().amber),
                                                 );
-                                            } else if entry.status != "UNSCANNED" && entry.suggested_db.abs() > 0.2 {
+                                            } else if !matches!(entry.status, "WAIT" | "ERR") && entry.suggested_db.abs() > 0.2 {
                                                 if ui
                                                     .add(small_button(&format!("Apply {:+.1} dB", entry.suggested_db)))
                                                     .clicked()
@@ -9622,12 +9743,19 @@ impl SoundyApp {
                                                     apply_batch.push((entry.track_id.clone(), Some(entry.suggested_db)));
                                                 }
                                             }
-                                            let stats = if entry.status == "UNSCANNED" {
-                                                "decoding...".to_string()
-                                            } else {
-                                                format!("Peak {:.1}  RMS {:.1} dBFS", entry.peak_dbfs, entry.rms_dbfs)
+                                            let stats = match entry.status {
+                                                "WAIT" => "decoding...".to_string(),
+                                                "ERR" => "decode failed".to_string(),
+                                                _ => format!("Peak {:.1}  RMS {:.1} dBFS", entry.peak_dbfs, entry.rms_dbfs),
                                             };
                                             ui.label(RichText::new(stats).size(10.0).color(pal().dim));
+                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                ui.label(RichText::new(format!("[{}]", entry.status)).size(10.0).strong().color(badge_col));
+                                                ui.add(
+                                                    Label::new(RichText::new(&entry.name).size(11.5).color(pal().text))
+                                                        .truncate(),
+                                                );
+                                            });
                                         });
                                     });
                                     ui.add_space(2.0);
@@ -10332,26 +10460,30 @@ impl SoundyApp {
                     SettingsTab::Access => {
                         ui.label(RichText::new("Phone / WebUI Access Control & Pairing PIN").size(12.0).strong().color(pal().text));
                         ui.add_space(4.0);
+                        let mut apply_access = false;
                         ui.horizontal(|ui| {
                             let w = (ui.available_width() - 160.0).max(120.0);
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut self.prefs.pairing_pin)
-                                        .hint_text("Pairing PIN (empty = open LAN/USB)")
-                                        .char_limit(24)
-                                        .desired_width(w),
-                                )
-                                .changed()
-                            {
+                            let pin_resp = ui.add(
+                                TextEdit::singleline(&mut self.prefs.pairing_pin)
+                                    .hint_text("Pairing PIN (empty = open LAN/USB)")
+                                    .char_limit(24)
+                                    .desired_width(w),
+                            );
+                            if pin_resp.changed() {
                                 save_prefs = true;
+                            }
+                            if pin_resp.lost_focus() || (pin_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                apply_access = true;
                             }
                             if ui.add(small_button("Generate 4-digit")).clicked() {
                                 self.prefs.pairing_pin = ((now_ms() % 9000) + 1000).to_string();
                                 save_prefs = true;
+                                apply_access = true;
                             }
                             if ui.add(small_button("Clear")).clicked() {
                                 self.prefs.pairing_pin.clear();
                                 save_prefs = true;
+                                apply_access = true;
                             }
                         });
                         ui.add_space(8.0);
@@ -10374,8 +10506,9 @@ impl SoundyApp {
                         );
                         if self.prefs.mixer_permission != prev_perm {
                             save_prefs = true;
+                            apply_access = true;
                         }
-                        if save_prefs {
+                        if apply_access {
                             let pin = self.prefs.pairing_pin.trim().to_string();
                             let pin_opt = if pin.is_empty() { None } else { Some(pin) };
                             self.net.set_access(pin_opt, self.prefs.mixer_permission);
@@ -10480,7 +10613,7 @@ impl SoundyApp {
         } else if open_update_after {
             self.settings_open = false;
             self.open_update_modal();
-        } else if close || modal.should_close() {
+        } else if close || (modal.should_close() && !self.shortcut_escape_consumed) {
             self.settings_open = false;
             self.shortcut_listening = None;
         }
@@ -10532,11 +10665,7 @@ impl SoundyApp {
             if let Some(sid) = snap.scene_id {
                 self.select_scene(Some(sid));
             }
-            for voice in snap.playing {
-                if self.track_index.contains_key(&voice.track_id) {
-                    self.play_track(&voice.track_id, Some(voice.looping));
-                }
-            }
+            self.pending_restore_voices = snap.playing;
             self.restore_session = None;
             SessionSnapshot::mark_clean();
             self.show_toast("Restored previous session", false);
@@ -10704,8 +10833,36 @@ impl eframe::App for SoundyApp {
                 }
             }
         }
+        self.shortcut_escape_consumed = false;
         self.pdf.poll(&ctx);
         self.drain_events();
+        if let Some((eq_tid, eq, at)) = self.quick_eq_dirty.clone() {
+            if at.elapsed() >= Duration::from_millis(250) {
+                self.quick_eq_dirty = None;
+                self.net.edit_track(
+                    eq_tid,
+                    TrackEditRequest {
+                        eq: Some(eq),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if !self.pending_restore_voices.is_empty() {
+            let mut still_pending = Vec::new();
+            let voices = std::mem::take(&mut self.pending_restore_voices);
+            for voice in voices {
+                if self.track_is_ready(&voice.track_id) {
+                    let prev_overlap = self.prefs.allow_overlap;
+                    self.prefs.allow_overlap = true;
+                    self.play_track(&voice.track_id, Some(voice.looping));
+                    self.prefs.allow_overlap = prev_overlap;
+                } else if !matches!(self.decoded.get(&voice.track_id), Some(DecodedSlot::Error { .. })) {
+                    still_pending.push(voice);
+                }
+            }
+            self.pending_restore_voices = still_pending;
+        }
         self.handle_dropped_files(&ctx);
         self.handle_keyboard(&ctx);
         self.frame_hovered_pad = None;
@@ -11140,7 +11297,7 @@ fn pad_cell(
         }
     }
     let dnd_hover = response.dnd_hover_payload::<PadDrag>().is_some();
-    let hovered = !dnd_hover && (response.hovered() || ui.rect_contains_pointer(rect));
+    let hovered = !dnd_hover && response.hovered();
     let pressed = response.is_pointer_button_down_on();
     let pad_anim_id = ui.scope_id().with(("pad_anim", &pad.track.id));
     let hover_t = anim_t_ch(ui.ctx(), pad_anim_id.with("hov"), AnimChannel::HoverCard, hovered, 0.11);
@@ -11263,7 +11420,7 @@ fn pad_cell(
             egui::pos2(rect.right() - 8.0, strip_bot),
         );
         let btn_gap = 3.0;
-        let btn_w = ((strip_rect.width() - btn_gap * 3.0) / 4.0).max(24.0);
+        let btn_w = ((strip_rect.width() - btn_gap * 3.0) / 4.0).max(16.0);
         let btn_h = 20.0;
         let mut bar_ui = ui.new_child(
             UiBuilder::new()
@@ -11573,13 +11730,13 @@ fn modal_bounds(ctx: &egui::Context, preferred_w: f32) -> (f32, f32) {
     (w, h)
 }
 
-fn vu_meter_bar(ui: &mut Ui, width: f32, height: f32, peak: f32, clipping: bool) {
+fn vu_meter_bar(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, height: f32, peak: f32, clipping: bool) {
     let w = width.max(24.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius::same(2), pal().input_bg);
     let raw_norm = (peak / 1.1).clamp(0.0, 1.0);
-    let meter_id = ui.scope_id().with(("vu_bar", (rect.min.x.round() as i32), (rect.min.y.round() as i32)));
+    let meter_id = ui.scope_id().with(("vu_bar", id_salt));
     let norm = anim_f_ch(ui.ctx(), meter_id, AnimChannel::Meter, raw_norm, 0.08).clamp(0.0, 1.0);
     if norm > 0.01 {
         let fill_w = (rect.width() * norm).max(2.0);
@@ -11929,7 +12086,16 @@ fn new_scene_id(existing: &[Scene]) -> String {
 fn scenes_signature(scenes: &[Scene]) -> String {
     scenes
         .iter()
-        .map(|scene| format!("{}:{}:{}", scene.id, scene.name, scene.tracks.join(",")))
+        .map(|scene| {
+            format!(
+                "{}:{}:{}:{}:{}",
+                scene.id,
+                scene.name,
+                scene.hotkey.as_deref().unwrap_or(""),
+                scene.note,
+                scene.tracks.join(",")
+            )
+        })
         .collect::<Vec<_>>()
         .join("|")
 }
@@ -11965,8 +12131,11 @@ fn fmt_duration(seconds: f32) -> String {
 }
 
 fn fmt_time(seconds: f32) -> String {
+    if !seconds.is_finite() {
+        return "0:00".to_string();
+    }
     let s = seconds.max(0.0);
-    if s < 10.0 && s > 0.0 && s.fract() != 0.0 && s < 10.0 {
+    if s < 10.0 && s > 0.0 && s.fract() != 0.0 {
         return format!("{s:.1}s");
     }
     let whole = s.floor() as u64;

@@ -459,7 +459,14 @@ fn clean_file_stem(raw: &str, ext: &str) -> std::result::Result<String, String> 
         return Err(format!("\"{stripped}\" is a reserved file name"));
     }
     let capped: String = stripped.chars().take(100).collect();
-    Ok(capped.trim().to_string())
+    let final_stem = capped.trim_end_matches(['.', ' ']).to_string();
+    if final_stem.is_empty() {
+        return Err("Sound name cannot be empty".to_string());
+    }
+    if is_windows_reserved(&final_stem) {
+        return Err(format!("\"{final_stem}\" is a reserved file name"));
+    }
+    Ok(final_stem)
 }
 
 fn clean_folder_rel(raw: &str) -> std::result::Result<String, String> {
