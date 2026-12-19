@@ -3038,13 +3038,14 @@ impl SoundyApp {
     fn draw_scene_swipe_overlay(&self, ctx: &egui::Context) {
         let horiz_thresh = self.prefs.gestures.horiz_swipe_threshold.clamp(60.0, 400.0);
         let vert_thresh = self.prefs.scroll_swipe_threshold.clamp(40.0, 600.0);
-        let use_horiz = self.horiz_swipe_pull.abs() >= 14.0 && self.horiz_swipe_pull.abs() > self.scene_swipe_pull.abs();
+        let use_horiz =
+            self.horiz_swipe_pull.abs() >= 14.0 && self.horiz_swipe_pull.abs() > self.scene_swipe_pull.abs();
         let active = if use_horiz {
             true
         } else {
             self.prefs.scroll_scene_swipe && self.scene_swipe_pull.abs() >= 14.0 && !self.scenes.is_empty()
         };
-        let alpha = anim_t_ch(ctx, egui::Id::unique("scene_swipe_vis"), AnimChannel::Overlay, active, 0.12);
+        let alpha = anim_t_ch(ctx, egui::Id::unique("scene_swipe_vis"), AnimChannel::Overlay, active, 0.14);
         if alpha <= 0.01 {
             return;
         }
@@ -3056,74 +3057,194 @@ impl SoundyApp {
             (self.scene_swipe_pull.abs() / vert_thresh).clamp(0.0, 1.0)
         };
         let progress = anim_f_ch(ctx, egui::Id::unique("scene_swipe_prog"), AnimChannel::Overlay, raw_progress, 0.08);
-        let pct = (progress * 100.0).round() as i32;
-        let (label, align, offset) = if use_horiz {
-            let act = if self.horiz_swipe_pull < 0.0 {
-                self.prefs.gestures.swipe_left
+
+        #[derive(Clone)]
+        struct EdgeSwipeMem {
+            horiz: bool,
+            negative: bool,
+            label: String,
+            available: bool,
+        }
+        let mem_id = egui::Id::unique("edge_swipe_mem");
+        let snapshot = if active {
+            let mem = if use_horiz {
+                let negative = self.horiz_swipe_pull < 0.0;
+                let act = if negative {
+                    self.prefs.gestures.swipe_left
+                } else {
+                    self.prefs.gestures.swipe_right
+                };
+                let (label, available) = match act {
+                    GestureAction::NextScene => match self.next_scene_target() {
+                        Some(idx) => (format!("Next: {}", self.scenes[idx].name), true),
+                        None => ("End of scenes".to_string(), false),
+                    },
+                    GestureAction::PrevScene => match self.previous_scene_target() {
+                        Some(idx) => (format!("Prev: {}", self.scenes[idx].name), true),
+                        None => ("First scene".to_string(), false),
+                    },
+                    other => (other.label().to_string(), true),
+                };
+                EdgeSwipeMem {
+                    horiz: true,
+                    negative,
+                    label,
+                    available,
+                }
             } else {
-                self.prefs.gestures.swipe_right
+                let pulling_down = self.scene_swipe_pull >= 0.0;
+                let go_next = if self.prefs.scroll_swipe_invert {
+                    !pulling_down
+                } else {
+                    pulling_down
+                };
+                let (label, available) = if go_next {
+                    match self.next_scene_target() {
+                        Some(idx) => (format!("Next: {}", self.scenes[idx].name), true),
+                        None => ("End of scenes".to_string(), false),
+                    }
+                } else {
+                    match self.previous_scene_target() {
+                        Some(idx) => (format!("Prev: {}", self.scenes[idx].name), true),
+                        None => ("First scene".to_string(), false),
+                    }
+                };
+                EdgeSwipeMem {
+                    horiz: false,
+                    negative: !pulling_down,
+                    label,
+                    available,
+                }
             };
-            let arrow = if self.horiz_swipe_pull < 0.0 { "<<" } else { ">>" };
-            (
-                format!("{arrow} Swipe: {} ({pct}%)", act.label()),
-                Align2::CENTER_CENTER,
-                Vec2::new(0.0, 0.0),
-            )
+            ctx.memory_mut(|m| m.data.insert_temp(mem_id, mem.clone()));
+            mem
+        } else if let Some(prev) = ctx.memory(|m| m.data.get_temp::<EdgeSwipeMem>(mem_id)) {
+            prev
         } else {
-            let pulling_down = self.scene_swipe_pull >= 0.0;
-            let go_next = if self.prefs.scroll_swipe_invert { !pulling_down } else { pulling_down };
-            let txt = if go_next {
-                match self.next_scene_target() {
-                    Some(idx) => format!(
-                        "{} Keep scrolling for Next Scene: {} ({pct}%)",
-                        if pulling_down { "v" } else { "^" },
-                        self.scenes[idx].name
-                    ),
-                    None => format!("End of scenes ({pct}%)"),
-                }
-            } else {
-                match self.previous_scene_target() {
-                    Some(idx) => format!(
-                        "{} Keep scrolling for Prev Scene: {} ({pct}%)",
-                        if pulling_down { "v" } else { "^" },
-                        self.scenes[idx].name
-                    ),
-                    None => format!("First scene ({pct}%)"),
-                }
-            };
-            let lift = 10.0 * anim_intensity(AnimChannel::Overlay).min(1.5);
-            if pulling_down {
-                (txt, Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0 + (1.0 - alpha) * lift))
-            } else {
-                (txt, Align2::CENTER_TOP, Vec2::new(0.0, 128.0 - (1.0 - alpha) * lift))
-            }
+            return;
         };
-        egui::Area::new(egui::Id::unique("scene_swipe_overlay"))
-            .order(egui::Order::Foreground)
-            .anchor(align, offset)
-            .interactable(false)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(pal().panel2.gamma_multiply(alpha))
-                    .stroke(Stroke::new(1.5, pal().amber.gamma_multiply(alpha)))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(300.0);
-                        ui.label(RichText::new(label).size(11.5).strong().color(pal().text.gamma_multiply(alpha)));
-                        ui.add_space(4.0);
-                        let (bar_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(272.0, 5.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(bar_rect, CornerRadius::same(3), pal().input_bg.gamma_multiply(alpha));
-                        let fill_rect = egui::Rect::from_min_size(
-                            bar_rect.min,
-                            Vec2::new(bar_rect.width() * progress, bar_rect.height()),
-                        );
-                        ui.painter()
-                            .rect_filled(fill_rect, CornerRadius::same(3), pal().amber.gamma_multiply(alpha));
-                    });
-            });
+
+        let screen = ctx.content_rect();
+        let eased = 1.0 - (1.0 - progress).powi(2);
+        let intensity = anim_intensity(AnimChannel::Overlay).clamp(0.5, 1.5);
+        let ready_t = if snapshot.available {
+            ((progress - 0.80) / 0.20).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let r = 24.0 + ready_t * 3.5 * intensity.min(1.2);
+        let slide = (0.35 + 0.65 * eased) * alpha;
+
+        let (center, dir, pill_anchor, pill_pos) = if snapshot.horiz {
+            if snapshot.negative {
+                // Swiping left pulls Edge's Forward bubble out of the right edge
+                let x = screen.right() + r - slide * (r + 36.0);
+                let c = egui::pos2(x, screen.center().y);
+                (c, Vec2::X, Align2::RIGHT_CENTER, egui::pos2(c.x - r - 10.0, c.y))
+            } else {
+                // Swiping right pulls Edge's Back bubble out of the left edge
+                let x = screen.left() - r + slide * (r + 36.0);
+                let c = egui::pos2(x, screen.center().y);
+                (c, Vec2::new(-1.0, 0.0), Align2::LEFT_CENTER, egui::pos2(c.x + r + 10.0, c.y))
+            }
+        } else if !snapshot.negative {
+            // Pulling down at bottom emerges from bottom edge
+            let y = screen.bottom() + r - slide * (r + 44.0);
+            let c = egui::pos2(screen.center().x, y);
+            (c, Vec2::Y, Align2::CENTER_BOTTOM, egui::pos2(c.x, c.y - r - 10.0))
+        } else {
+            // Pulling up at top emerges below header
+            let top_base = (screen.top() + 108.0).min(screen.center().y);
+            let y = top_base - r + slide * (r + 28.0);
+            let c = egui::pos2(screen.center().x, y);
+            (c, Vec2::new(0.0, -1.0), Align2::CENTER_TOP, egui::pos2(c.x, c.y + r + 10.0))
+        };
+
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("edge_swipe_arrow_layer"),
+        ));
+
+        // Subtle Edge elevation shadow
+        painter.circle_filled(
+            center + Vec2::new(0.0, 3.0),
+            r + 2.5,
+            Color32::from_black_alpha((88.0 * alpha).round().clamp(0.0, 255.0) as u8),
+        );
+        if ready_t > 0.02 {
+            painter.circle_stroke(
+                center,
+                r + 4.5 * ready_t,
+                Stroke::new(2.0, pal().amber.gamma_multiply(alpha * ready_t * 0.45)),
+            );
+        }
+
+        let circle_fill = lerp_color(pal().panel2, pal().amber, ready_t).gamma_multiply(alpha);
+        painter.circle_filled(center, r, circle_fill);
+        painter.circle_stroke(
+            center,
+            r,
+            Stroke::new(1.5, lerp_color(pal().line2, pal().amber, ready_t).gamma_multiply(alpha)),
+        );
+
+        // Radial progress arc around perimeter (Microsoft Edge pull ring)
+        if progress > 0.02 && ready_t < 0.99 {
+            let steps = 36usize;
+            let max_step = ((steps as f32) * progress).ceil().max(1.0) as usize;
+            let start_ang = -std::f32::consts::FRAC_PI_2;
+            let pts: Vec<egui::Pos2> = (0..=max_step)
+                .map(|i| {
+                    let t = (i as f32 / steps as f32).min(progress);
+                    let ang = start_ang + t * std::f32::consts::TAU;
+                    egui::pos2(center.x + (r - 1.5) * ang.cos(), center.y + (r - 1.5) * ang.sin())
+                })
+                .collect();
+            if pts.len() >= 2 {
+                let arc_col = if snapshot.available { pal().amber } else { pal().dim2 };
+                painter.add(egui::Shape::line(pts, Stroke::new(3.0, arc_col.gamma_multiply(alpha))));
+            }
+        }
+
+        // Crisp directional vector arrow inside the Edge bubble with subtle pull travel
+        let arrow_shift = dir * ((progress - 0.5) * 4.5 * intensity);
+        let ac = center + arrow_shift;
+        let perp = Vec2::new(-dir.y, dir.x);
+        let arrow_col = if snapshot.available {
+            lerp_color(pal().text, pal().amber_dark, ready_t).gamma_multiply(alpha)
+        } else {
+            pal().dim2.gamma_multiply(alpha)
+        };
+        let shaft_len = 8.0 + ready_t * 1.5;
+        let head_len = 6.5 + ready_t * 1.0;
+        let tip = ac + dir * shaft_len;
+        let tail = ac - dir * shaft_len;
+        let stroke = Stroke::new(2.7, arrow_col);
+        painter.line_segment([tail, tip], stroke);
+        painter.line_segment([tip, tip - dir * head_len + perp * head_len], stroke);
+        painter.line_segment([tip, tip - dir * head_len - perp * head_len], stroke);
+
+        // Compact Material You target cue pill beside the Edge bubble
+        let galley = painter.layout_no_wrap(
+            snapshot.label,
+            FontId::proportional(11.5),
+            pal().text.gamma_multiply(alpha),
+        );
+        let pill_rect = pill_anchor.anchor_size(pill_pos, galley.size() + Vec2::new(20.0, 12.0));
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(theme::RADIUS_PILL),
+            pal().panel2.gamma_multiply(alpha * 0.96),
+        );
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(theme::RADIUS_PILL),
+            Stroke::new(
+                1.2,
+                lerp_color(pal().line2, pal().amber, ready_t).gamma_multiply(alpha),
+            ),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill_rect.min + Vec2::new(10.0, 6.0), galley, Color32::TRANSPARENT);
     }
 
     fn unified_toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {

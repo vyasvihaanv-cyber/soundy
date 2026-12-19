@@ -24,8 +24,8 @@ const KS_PASS = 'soundy-local';
 
 const MIN_SDK = 24;
 const TARGET_SDK = 34;
-const VERSION_CODE = 18;
-const VERSION_NAME = '0.7.4';
+const VERSION_CODE = 19;
+const VERSION_NAME = '0.7.5';
 
 const ABIS = [
   { target: 'aarch64-linux-android', abi: 'arm64-v8a', clang: 'aarch64-linux-android24-clang' },
